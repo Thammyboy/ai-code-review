@@ -1,0 +1,15 @@
+name: AI Code Review
+description: Reviews pull requests with an LLM and comments on bugs and security problems.
+author: Tham
+
+inputs:
+  github_token:
+    description: Token used to comment on the pull request. The default is the workflow's own GITHUB_TOKEN.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  # A Docker container action: GitHub builds this Dockerfile and runs it.
+  # Inputs reach the container as environment variables (github_token -> INPUT_GITHUB_TOKEN).
+  using: docker
+  image: Dockerfile

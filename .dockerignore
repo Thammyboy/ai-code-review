@@ -1,0 +1,11 @@
+# Only src/ and requirements.txt are needed in the image.
+.git
+.github
+.venv
+venv
+tests
+**/__pycache__
+.pytest_cache
+.ruff_cache
+.env
+*.md
