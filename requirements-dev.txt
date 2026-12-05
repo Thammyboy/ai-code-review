@@ -1,0 +1,4 @@
+# Tools for local development and tests (not in the Docker image)
+-r requirements.txt
+pytest==9.2.0
+ruff==0.17.6

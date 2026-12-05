@@ -1,0 +1,2 @@
+# Runtime dependencies (installed into the Docker image)
+httpx==0.29.0
