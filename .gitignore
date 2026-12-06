@@ -13,3 +13,6 @@ venv/
 # Editors
 .vscode/
 .idea/
+
+# Personal notes (not for the public repo)
+requirements-personal.md
