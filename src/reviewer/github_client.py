@@ -1,14 +1,22 @@
 """A very small GitHub REST API client.
 
-Milestone 1 only needs one call: post a comment on a pull request.
-Later milestones add more methods here (fetch the diff, post review comments).
+Milestone 1: post a comment on a pull request.
+Milestone 2: list a pull request's changed files and read the repo's config file.
+Later milestones add review comments here.
 """
 
 from __future__ import annotations
 
+import base64
+from typing import Any
+
 import httpx
 
 GITHUB_API_URL = "https://api.github.com"
+
+# GitHub returns at most 100 files per page and at most 3,000 files per PR.
+FILES_PER_PAGE = 100
+MAX_FILE_PAGES = 30
 
 
 class GitHubClient:
@@ -43,6 +51,37 @@ class GitHubClient:
         )
         response.raise_for_status()
         return str(response.json()["html_url"])
+
+    def get_pr_files(self, repo: str, pr_number: int) -> list[dict[str, Any]]:
+        """Return every changed file of a pull request, following pagination (F2).
+
+        Each item has `filename`, `status`, `additions`, `deletions` and usually
+        `patch` (the unified diff hunks). GitHub leaves `patch` out for binary
+        files and very large diffs.
+        """
+        files: list[dict[str, Any]] = []
+        for page in range(1, MAX_FILE_PAGES + 1):
+            response = self._client.get(
+                f"/repos/{repo}/pulls/{pr_number}/files",
+                params={"per_page": FILES_PER_PAGE, "page": page},
+            )
+            response.raise_for_status()
+            batch = response.json()
+            files.extend(batch)
+            if len(batch) < FILES_PER_PAGE:
+                break
+        return files
+
+    def get_file_text(self, repo: str, path: str, ref: str) -> str | None:
+        """Return a text file's content at a commit, or None if it does not exist."""
+        response = self._client.get(f"/repos/{repo}/contents/{path}", params={"ref": ref})
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("type") != "file":
+            return None
+        return base64.b64decode(data["content"]).decode("utf-8")
 
     def close(self) -> None:
         self._client.close()

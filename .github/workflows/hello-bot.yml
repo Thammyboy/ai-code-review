@@ -1,4 +1,4 @@
-# Runs the bot on this repository's own pull requests (milestone 1: say hello).
+# Runs the bot on this repository's own pull requests (milestone 2: comment with the diff plan).
 name: AI code review
 
 on:
