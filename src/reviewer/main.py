@@ -1,7 +1,9 @@
 """Entry point of the container action.
 
-Milestone 1 ("Hello, Action"): when a pull request is opened or updated,
-post "Hello from the bot" as a comment on it.
+Milestone 2 ("Read the diff"): when a pull request is opened or updated, fetch
+its changed files, drop the ones that should not be reviewed, apply the size
+limits, split the rest into chunks, and post a comment that says what would be
+sent to the LLM and what was skipped. No LLM yet; that is milestone 3.
 
 GitHub gives a Docker action everything it needs through environment variables:
   GITHUB_EVENT_NAME   which event started the workflow, e.g. "pull_request"
@@ -16,19 +18,65 @@ import json
 import os
 import sys
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 
+from reviewer.config import CONFIG_PATH, Config, ConfigError, parse_config
+from reviewer.diff import ChangedFile, DiffPlan, plan_review
 from reviewer.github_client import GitHubClient
 
-HELLO_MESSAGE = "Hello from the bot :wave:"
+COMMENT_TITLE = "### AI code review: diff plan"
 
 
-def get_pr_number(event_path: str) -> int:
-    """Read the pull request number from the event payload file."""
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    base_sha: str
+
+
+def read_event(event_path: str) -> PullRequest:
+    """Read the pull request number and base commit from the event payload file."""
     payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
-    return int(payload["pull_request"]["number"])
+    pr = payload["pull_request"]
+    return PullRequest(number=int(pr["number"]), base_sha=str(pr["base"]["sha"]))
+
+
+def load_config(github: GitHubClient, repo: str, base_sha: str) -> Config:
+    """Read `.ai-review.yml` from the PR's base commit, not from the PR itself.
+
+    Reading it from the base means a pull request cannot change its own review
+    settings, for example to ignore the file it is trying to sneak in.
+    """
+    text = github.get_file_text(repo, CONFIG_PATH, base_sha)
+    if text is None:
+        print(f"No {CONFIG_PATH} on the base branch. Using the defaults.")
+    else:
+        print(f"Using {CONFIG_PATH} from the base branch.")
+    return parse_config(text)
+
+
+def format_plan(plan: DiffPlan) -> str:
+    """Markdown for the PR comment and the log."""
+    lines = [
+        COMMENT_TITLE,
+        "",
+        f"Changed files: **{plan.total_files}**. "
+        f"Would review **{len(plan.files)}** in **{len(plan.chunks)}** chunk(s), "
+        f"about **{plan.tokens:,}** tokens.",
+    ]
+    if plan.chunks:
+        lines += ["", "| Chunk | Hunks | Tokens (est.) |", "| --- | --- | --- |"]
+        lines += [
+            f"| `{chunk.label}` | {len(chunk.hunks)} | {chunk.tokens:,} |" for chunk in plan.chunks
+        ]
+    if plan.skipped:
+        lines += ["", f"<details><summary>Skipped ({len(plan.skipped)})</summary>", ""]
+        lines += [f"- `{item.path}`: {item.reason}" for item in plan.skipped]
+        lines += ["", "</details>"]
+    lines += ["", "_No LLM review yet: this is milestone 2 of the bot._"]
+    return "\n".join(lines)
 
 
 def run(env: Mapping[str, str], client: GitHubClient | None = None) -> int:
@@ -48,22 +96,33 @@ def run(env: Mapping[str, str], client: GitHubClient | None = None) -> int:
         return 1
 
     repo = env["GITHUB_REPOSITORY"]
-    pr_number = get_pr_number(env["GITHUB_EVENT_PATH"])
-    print(f"Commenting on {repo} PR #{pr_number}")
+    pr = read_event(env["GITHUB_EVENT_PATH"])
+    print(f"Reading the diff of {repo} PR #{pr.number}")
 
     own_client = client is None
     api_url = env.get("GITHUB_API_URL", "https://api.github.com")
     github = client or GitHubClient(token, api_url=api_url)
+    step = "reading the config"
     try:
-        url = github.post_pr_comment(repo, pr_number, HELLO_MESSAGE)
+        config = load_config(github, repo, pr.base_sha)
+        step = "listing the changed files"
+        files = [ChangedFile.from_api(item) for item in github.get_pr_files(repo, pr.number)]
+        plan = plan_review(files, config)
+        body = format_plan(plan)
+        print(body)
+        step = "posting the comment"
+        url = github.post_pr_comment(repo, pr.number, body)
+    except ConfigError as error:
+        print(f"::error::{error}")
+        return 1
     except httpx.HTTPStatusError as error:
         # Print only the status code, never the request (it holds the token).
         status = error.response.status_code
-        print(f"::error::GitHub API returned HTTP {status} when posting the comment.")
+        print(f"::error::GitHub API returned HTTP {status} when {step}.")
         if status == 403:
             print(
-                "Hint: the workflow needs `permissions: pull-requests: write`, "
-                "and PRs from forks only get a read-only token."
+                "Hint: the workflow needs `permissions: contents: read` and "
+                "`pull-requests: write`, and PRs from forks only get a read-only token."
             )
         return 1
     finally:
