@@ -56,3 +56,29 @@ def test_partial_limits_keep_other_defaults() -> None:
 def test_bad_config_gives_a_clear_error(text: str, message: str) -> None:
     with pytest.raises(ConfigError, match=message.replace(".", r"\.")):
         parse_config(text)
+
+
+def test_llm_settings_default_and_override() -> None:
+    assert parse_config(None).llm.model == "claude-opus-5-5"
+    config = parse_config(
+        "llm:\n  model: claude-haiku-5-5\n  effort: low\n"
+        "  input_price_per_mtok: 0.1\n  output_price_per_mtok: 0.5\n"
+    )
+    assert config.llm.model == "claude-haiku-5-5"
+    assert config.llm.effort == "low"
+    assert config.llm.input_price_per_mtok == 0.1
+    assert config.limits.max_files == 50  # other sections keep their defaults
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("llm:\n  effort: extreme\n", "llm.effort"),
+        ("llm:\n  provider: openai\n", "llm.provider"),
+        ("llm:\n  input_price_per_mtok: -1\n", "llm.input_price_per_mtok"),
+        ("llm:\n  api_key: sk-123\n", "llm.api_key"),  # keys never go in the config file
+    ],
+)
+def test_bad_llm_settings_give_a_clear_error(text: str, message: str) -> None:
+    with pytest.raises(ConfigError, match=message.replace(".", r"\.")):
+        parse_config(text)

@@ -1,4 +1,4 @@
-# Only src/ and requirements.txt are needed in the image.
+# Only src/, prompts/ and requirements.txt are needed in the image.
 .git
 .github
 .venv
@@ -9,3 +9,5 @@ tests
 .ruff_cache
 .env
 *.md
+# ...but keep the review prompts, which are Markdown files.
+!prompts/*.md

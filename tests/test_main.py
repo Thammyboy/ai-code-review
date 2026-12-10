@@ -1,4 +1,5 @@
-"""Tests for the action's entry point. No real network: httpx.MockTransport fakes GitHub."""
+"""Tests for the action's entry point. No real network: httpx.MockTransport fakes GitHub
+and FakeLLM (tests/fakes.py) fakes the LLM."""
 
 from __future__ import annotations
 
@@ -8,11 +9,15 @@ from pathlib import Path
 
 import httpx
 import pytest
+from fakes import FakeLLM, finding
 
 from reviewer.github_client import GitHubClient
-from reviewer.main import COMMENT_TITLE, read_event, run
+from reviewer.llm import LLMError
+from reviewer.main import read_event, run
+from reviewer.review import SUMMARY_TITLE
 
 FAKE_TOKEN = "fake-token-for-tests"
+FAKE_LLM_KEY = "sk-fake-llm-key-for-tests"
 
 PR_FILES = [
     {
@@ -87,22 +92,88 @@ def test_read_event_reads_number_and_base(event_file: Path) -> None:
     assert (pr.number, pr.base_sha) == (7, "base123")
 
 
-def test_posts_diff_plan_comment(event_file: Path) -> None:
+def test_posts_one_summary_comment_with_findings(event_file: Path) -> None:
     seen: list[httpx.Request] = []
-    code = run(make_env(event_file), client=fake_github(seen))
+    llm = FakeLLM({"findings": [finding(line=2, message="x changed without a test.")]})
+    code = run(make_env(event_file), client=fake_github(seen), provider=llm)
 
     assert code == 0
+    assert len(llm.calls) == 1  # one chunk: src/app.py
+    assert "+x = 2" in llm.calls[0][1]
     body = posted_body(seen)
-    assert body.startswith(COMMENT_TITLE)
-    assert "`src/app.py`" in body
+    assert body.startswith(SUMMARY_TITLE + "\n")
+    assert "| high | 1 |" in body
+    assert "`src/app.py` line 2: x changed without a test." in body
     assert "`package-lock.json`: matches ignore pattern" in body
     assert "`logo.png`: matches ignore pattern" in body
     assert all(r.headers["Authorization"] == f"Bearer {FAKE_TOKEN}" for r in seen)
 
 
+def test_dry_run_prints_the_summary_and_posts_nothing(
+    event_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[httpx.Request] = []
+    llm = FakeLLM({"findings": [finding(message="Dry run finding.")]})
+    code = run(make_env(event_file, INPUT_DRY_RUN="true"), client=fake_github(seen), provider=llm)
+
+    output = capsys.readouterr().out
+    assert code == 0
+    assert not [r for r in seen if r.method == "POST"]
+    assert SUMMARY_TITLE + " (dry run)" in output
+    assert "Dry run finding." in output
+
+
+def test_missing_llm_key_skips_the_review_but_succeeds(
+    event_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[httpx.Request] = []
+    code = run(make_env(event_file), client=fake_github(seen))  # no LLM_API_KEY, no provider
+
+    assert code == 0
+    assert "LLM_API_KEY is not set" in capsys.readouterr().out
+    assert "Review skipped: no LLM API key" in posted_body(seen)
+
+
+def test_llm_outage_never_fails_the_pr(event_file: Path) -> None:
+    seen: list[httpx.Request] = []
+    llm = FakeLLM(LLMError("LLM API returned HTTP 500"))
+    code = run(make_env(event_file), client=fake_github(seen), provider=llm)
+
+    assert code == 0
+    assert "`src/app.py`: LLM call failed: LLM API returned HTTP 500" in posted_body(seen)
+
+
+def test_llm_key_is_never_printed(
+    event_file: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """N1: run the real provider wiring with a fake SDK call and check the log for the key."""
+    import reviewer.main as main_module
+
+    captured: dict[str, str] = {}
+
+    def fake_make_provider(api_key: str, settings: object) -> FakeLLM:
+        captured["key"] = api_key
+        return FakeLLM({"findings": [finding()]})
+
+    monkeypatch.setattr(main_module, "make_provider", fake_make_provider)
+    seen: list[httpx.Request] = []
+    env = make_env(event_file, LLM_API_KEY=FAKE_LLM_KEY, INPUT_DRY_RUN="true")
+    code = run(env, client=fake_github(seen))
+
+    output = capsys.readouterr().out
+    assert code == 0
+    assert captured["key"] == FAKE_LLM_KEY
+    assert FAKE_LLM_KEY not in output
+    assert FAKE_TOKEN not in output
+
+
 def test_config_is_read_from_the_base_commit(event_file: Path) -> None:
     seen: list[httpx.Request] = []
-    run(make_env(event_file), client=fake_github(seen, config_yaml="ignore: ['src/**']\n"))
+    run(
+        make_env(event_file),
+        client=fake_github(seen, config_yaml="ignore: ['src/**']\n"),
+        provider=FakeLLM(),
+    )
 
     [config_request] = [r for r in seen if "contents" in r.url.path]
     assert config_request.url.params["ref"] == "base123"
@@ -136,7 +207,7 @@ def test_api_error_never_prints_the_token(
     event_file: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seen: list[httpx.Request] = []
-    code = run(make_env(event_file), client=fake_github(seen, files_status=403))
+    code = run(make_env(event_file), client=fake_github(seen, files_status=403), provider=FakeLLM())
 
     output = capsys.readouterr().out
     assert code == 1

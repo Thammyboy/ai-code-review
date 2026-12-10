@@ -1,15 +1,17 @@
 """Entry point of the container action.
 
-Milestone 2 ("Read the diff"): when a pull request is opened or updated, fetch
-its changed files, drop the ones that should not be reviewed, apply the size
-limits, split the rest into chunks, and post a comment that says what would be
-sent to the LLM and what was skipped. No LLM yet; that is milestone 3.
+Milestone 3 ("First AI review"): when a pull request is opened or updated, fetch
+its changed files, filter and chunk them (milestone 2), send each chunk to the
+LLM with prompt v1, validate the JSON it returns, and post one summary comment.
+In dry-run mode the summary is printed to the log and nothing is posted.
 
 GitHub gives a Docker action everything it needs through environment variables:
   GITHUB_EVENT_NAME   which event started the workflow, e.g. "pull_request"
   GITHUB_EVENT_PATH   path to a JSON file with the full event payload
   GITHUB_REPOSITORY   "owner/repo"
   INPUT_GITHUB_TOKEN  the `github_token` input from action.yml
+  INPUT_DRY_RUN       the `dry_run` input from action.yml ("true" or "false")
+  LLM_API_KEY         the LLM key, from the workflow's `env:` and an Actions secret (N1)
 """
 
 from __future__ import annotations
@@ -26,8 +28,10 @@ import httpx
 from reviewer.config import CONFIG_PATH, Config, ConfigError, parse_config
 from reviewer.diff import ChangedFile, DiffPlan, plan_review
 from reviewer.github_client import GitHubClient
+from reviewer.llm import LLMProvider, make_provider
+from reviewer.review import format_not_reviewed, format_summary, run_review
 
-COMMENT_TITLE = "### AI code review: diff plan"
+PLAN_TITLE = "AI code review: diff plan"
 
 
 @dataclass(frozen=True)
@@ -58,9 +62,9 @@ def load_config(github: GitHubClient, repo: str, base_sha: str) -> Config:
 
 
 def format_plan(plan: DiffPlan) -> str:
-    """Markdown for the PR comment and the log."""
+    """Markdown of the diff plan, printed to the log before the review."""
     lines = [
-        COMMENT_TITLE,
+        PLAN_TITLE,
         "",
         f"Changed files: **{plan.total_files}**. "
         f"Would review **{len(plan.files)}** in **{len(plan.chunks)}** chunk(s), "
@@ -75,15 +79,22 @@ def format_plan(plan: DiffPlan) -> str:
         lines += ["", f"<details><summary>Skipped ({len(plan.skipped)})</summary>", ""]
         lines += [f"- `{item.path}`: {item.reason}" for item in plan.skipped]
         lines += ["", "</details>"]
-    lines += ["", "_No LLM review yet: this is milestone 2 of the bot._"]
     return "\n".join(lines)
 
 
-def run(env: Mapping[str, str], client: GitHubClient | None = None) -> int:
+def is_true(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def run(
+    env: Mapping[str, str],
+    client: GitHubClient | None = None,
+    provider: LLMProvider | None = None,
+) -> int:
     """Do the work and return a process exit code (0 means success).
 
-    `env` and `client` are parameters so tests can pass fakes instead of
-    touching real environment variables or the real GitHub API.
+    `env`, `client` and `provider` are parameters so tests can pass fakes instead
+    of touching real environment variables, the GitHub API or the LLM API.
     """
     event_name = env.get("GITHUB_EVENT_NAME", "")
     if event_name != "pull_request":
@@ -95,9 +106,11 @@ def run(env: Mapping[str, str], client: GitHubClient | None = None) -> int:
         print("::error::No GitHub token. Pass `github_token` to the action.")
         return 1
 
+    dry_run = is_true(env.get("INPUT_DRY_RUN"))
     repo = env["GITHUB_REPOSITORY"]
     pr = read_event(env["GITHUB_EVENT_PATH"])
-    print(f"Reading the diff of {repo} PR #{pr.number}")
+    mode = " (dry run: nothing is posted)" if dry_run else ""
+    print(f"Reviewing {repo} PR #{pr.number}{mode}")
 
     own_client = client is None
     api_url = env.get("GITHUB_API_URL", "https://api.github.com")
@@ -108,8 +121,25 @@ def run(env: Mapping[str, str], client: GitHubClient | None = None) -> int:
         step = "listing the changed files"
         files = [ChangedFile.from_api(item) for item in github.get_pr_files(repo, pr.number)]
         plan = plan_review(files, config)
-        body = format_plan(plan)
-        print(body)
+        print(format_plan(plan))
+
+        # N1: the key comes only from the environment and is never printed.
+        api_key = env.get("LLM_API_KEY", "")
+        if not plan.chunks:
+            body = format_not_reviewed(plan, "nothing to review after filtering.")
+        elif provider is None and not api_key:
+            # N14: a missing key (for example on a fork PR) skips the review, it never fails the PR.
+            print("::warning::LLM_API_KEY is not set, so the LLM review is skipped.")
+            body = format_not_reviewed(plan, "no LLM API key (`LLM_API_KEY` secret) available.")
+        else:
+            llm = provider or make_provider(api_key, config.llm)
+            result = run_review(llm, plan)
+            body = format_summary(plan, result, config.llm, dry_run=dry_run)
+
+        if dry_run:
+            print("Dry run. The summary comment would be:")
+            print(body)
+            return 0
         step = "posting the comment"
         url = github.post_pr_comment(repo, pr.number, body)
     except ConfigError as error:

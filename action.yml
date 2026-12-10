@@ -7,9 +7,17 @@ inputs:
     description: Token used to comment on the pull request. The default is the workflow's own GITHUB_TOKEN.
     required: false
     default: ${{ github.token }}
+  dry_run:
+    description: When "true", print the review to the log and post nothing (F13). Safe for trying the bot on real PRs.
+    required: false
+    default: "false"
+
+# The LLM key is not an input: pass it as the step's `env: LLM_API_KEY: ${{ secrets.LLM_API_KEY }}`.
+# It then reaches the container as an environment variable only (N1).
 
 runs:
   # A Docker container action: GitHub builds this Dockerfile and runs it.
-  # Inputs reach the container as environment variables (github_token -> INPUT_GITHUB_TOKEN).
+  # Inputs reach the container as environment variables (github_token -> INPUT_GITHUB_TOKEN,
+  # dry_run -> INPUT_DRY_RUN).
   using: docker
   image: Dockerfile

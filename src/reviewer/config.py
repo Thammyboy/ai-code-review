@@ -1,4 +1,4 @@
-"""Settings a repository can put in `.ai-review.yml` (F3, N7, N8).
+"""Settings a repository can put in `.ai-review.yml` (F3, F5, N7 to N10).
 
 Every field has a default, so a repository with no config file gets sensible
 behaviour. Unknown keys are rejected, so a typo such as `max_file` gives a
@@ -15,11 +15,17 @@ Example `.ai-review.yml`:
       max_changed_lines: 2000
       max_chunk_tokens: 8000
       max_run_tokens: 60000
+    llm:
+      model: claude-opus-5-5
+      effort: medium
+      max_output_tokens: 16000
+      input_price_per_mtok: 4.0    # US dollars per million input tokens
+      output_price_per_mtok: 20.0  # US dollars per million output tokens
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -40,12 +46,31 @@ class Limits(BaseModel):
     max_run_tokens: int = Field(default=60000, ge=1000)
 
 
+class LLMSettings(BaseModel):
+    """Which model reviews the diff, and its price for the cost estimate (F5, N9, N10).
+
+    Prices live here, not in the code, so a price change is a config change.
+    The defaults match Anthropic's published price for the default model; check
+    https://platform.claude.com/docs/en/about-claude/pricing when you change model.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["anthropic"] = "anthropic"
+    model: str = Field(default="claude-opus-5-5", min_length=1)
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    max_output_tokens: int = Field(default=16000, ge=1000)
+    input_price_per_mtok: float = Field(default=4.0, ge=0)
+    output_price_per_mtok: float = Field(default=20.0, ge=0)
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ignore: list[str] = Field(default_factory=list)
     use_default_ignore: bool = True
     limits: Limits = Field(default_factory=Limits)
+    llm: LLMSettings = Field(default_factory=LLMSettings)
 
 
 class ConfigError(ValueError):

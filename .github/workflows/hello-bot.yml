@@ -1,4 +1,4 @@
-# Runs the bot on this repository's own pull requests (milestone 2: comment with the diff plan).
+# Runs the bot on this repository's own pull requests (milestone 3: LLM review, one summary comment).
 name: AI code review
 
 on:
@@ -19,3 +19,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run the bot
         uses: ./
+        with:
+          # Set the repository variable AI_REVIEW_DRY_RUN to "true" to only log the review.
+          dry_run: ${{ vars.AI_REVIEW_DRY_RUN || 'false' }}
+        env:
+          # N1: the key lives only in Actions secrets and reaches the container as an env var.
+          # PRs from forks get no secrets, so there the bot skips the review instead.
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
