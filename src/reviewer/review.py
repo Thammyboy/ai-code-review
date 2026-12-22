@@ -1,4 +1,4 @@
-"""Ask the LLM to review each chunk and turn its answers into one summary (F5, F6, F7, N10).
+"""Ask the LLM to review each chunk and validate what it says (F5, F6, F9).
 
 For every chunk of the diff plan:
 
@@ -8,32 +8,29 @@ For every chunk of the diff plan:
    pydantic. On bad output, retry once; if it is still bad, skip the chunk and
    say so in the summary (F6).
 3. Drop findings that point at a different file or at a line that was not added
-   in this chunk, so every finding can later become an inline comment (F6, M4).
+   in this chunk, so every finding can become an inline comment (F6).
 
-The summary comment lists the findings by severity, what was skipped, the tokens
-used and the estimated cost of the run (F7, N10).
+`select_findings` then applies the severity and confidence thresholds (F9).
+Turning findings into comments happens in `comments.py`.
 """
 
 from __future__ import annotations
 
 import json
-from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from reviewer.config import LLMSettings
+from reviewer.config import LLMSettings, ReviewSettings
 from reviewer.diff import Chunk, DiffPlan, Skipped
 from reviewer.llm import LLMError, LLMProvider
 
 PROMPT_VERSION = "v1"
 PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
-SUMMARY_TITLE = "### AI code review"
-SEVERITIES = ("high", "medium", "low")
+SEVERITIES: tuple[str, ...] = ("high", "medium", "low")
 MAX_ATTEMPTS = 2  # first try plus one retry on invalid output (F6)
-MAX_FINDINGS_IN_SUMMARY = 50
 
 # The JSON shape the model must return. Sent to the API as a structured-output
 # schema, and checked again below with the `Finding` model.
@@ -100,6 +97,8 @@ class InvalidOutput(ValueError):
 class ReviewResult:
     findings: list[Finding] = field(default_factory=list)
     skipped: list[Skipped] = field(default_factory=list)  # chunks the LLM did not review
+    # The text of every line that has a finding, used to recognise it on the next push (F8).
+    line_text: dict[tuple[str, int], str] = field(default_factory=dict)
     chunks_reviewed: int = 0
     dropped: int = 0  # findings that pointed outside the diff
     input_tokens: int = 0
@@ -130,14 +129,14 @@ def build_user_message(chunk: Chunk) -> str:
 # --- Validation -------------------------------------------------------------
 
 
-def added_lines(chunk: Chunk) -> set[int]:
-    """New-file line numbers of the lines this chunk adds (the `+` lines)."""
-    lines: set[int] = set()
+def added_line_text(chunk: Chunk) -> dict[int, str]:
+    """The lines this chunk adds (the `+` lines): new-file line number to text."""
+    lines: dict[int, str] = {}
     for hunk in chunk.hunks:
         number = hunk.new_start
         for line in hunk.lines:
             if line.startswith("+"):
-                lines.add(number)
+                lines[number] = line[1:]
                 number += 1
             elif line.startswith(" ") or line == "":
                 number += 1  # context line (GitHub may strip the space of an empty one)
@@ -160,7 +159,7 @@ def parse_output(text: str) -> ReviewOutput:
 
 def keep_findings_in_diff(findings: list[Finding], chunk: Chunk) -> tuple[list[Finding], int]:
     """Keep findings on a line this chunk adds; return them and how many were dropped (F6)."""
-    allowed = added_lines(chunk)
+    allowed = added_line_text(chunk)
     path = chunk.path
     kept = [
         finding
@@ -169,6 +168,24 @@ def keep_findings_in_diff(findings: list[Finding], chunk: Chunk) -> tuple[list[F
     ]
     kept = [finding.model_copy(update={"file": path}) for finding in kept]
     return kept, len(findings) - len(kept)
+
+
+# --- Thresholds --------------------------------------------------------------
+
+
+def select_findings(
+    findings: list[Finding], settings: ReviewSettings
+) -> tuple[list[Finding], list[Finding]]:
+    """Split into findings worth posting, most important first, and the rest (F9, N16)."""
+    lowest = SEVERITIES.index(settings.min_severity)
+    kept: list[Finding] = []
+    below: list[Finding] = []
+    for finding in findings:
+        severe = SEVERITIES.index(finding.severity) <= lowest
+        sure = finding.confidence >= settings.min_confidence
+        (kept if severe and sure else below).append(finding)
+    kept.sort(key=lambda f: (SEVERITIES.index(f.severity), -f.confidence, f.file, f.line))
+    return kept, below
 
 
 # --- Running the review ------------------------------------------------------
@@ -196,6 +213,8 @@ def review_chunk(provider: LLMProvider, system: str, chunk: Chunk, result: Revie
             continue
         kept, dropped = keep_findings_in_diff(output.findings, chunk)
         result.findings.extend(kept)
+        text = added_line_text(chunk)
+        result.line_text.update({(f.file, f.line): text[f.line] for f in kept})
         result.dropped += dropped
         result.chunks_reviewed += 1
         if dropped:
@@ -213,75 +232,3 @@ def run_review(provider: LLMProvider, plan: DiffPlan, system: str | None = None)
         print(f"Reviewing {chunk.label} (about {chunk.tokens:,} tokens)")
         review_chunk(provider, system, chunk, result)
     return result
-
-
-# --- Summary comment ---------------------------------------------------------
-
-
-def _skipped_section(skipped: list[Skipped]) -> list[str]:
-    if not skipped:
-        return []
-    lines = ["", f"<details><summary>Not reviewed ({len(skipped)})</summary>", ""]
-    lines += [f"- `{item.path}`: {item.reason}" for item in skipped]
-    return [*lines, "", "</details>"]
-
-
-def format_finding(finding: Finding) -> str:
-    line = (
-        f"- **{finding.severity}** {finding.category} in `{finding.file}` "
-        f"line {finding.line}: {finding.message.strip()}"
-    )
-    if finding.suggested_fix.strip():
-        fix = " ".join(finding.suggested_fix.split())
-        line += f"\n  Suggested fix: {fix}"
-    return line
-
-
-def format_summary(
-    plan: DiffPlan, result: ReviewResult, settings: LLMSettings, dry_run: bool = False
-) -> str:
-    """Markdown for the one summary comment (F7, N10)."""
-    counts = Counter(finding.severity for finding in result.findings)
-    ordered = sorted(
-        result.findings,
-        key=lambda f: (SEVERITIES.index(f.severity), -f.confidence, f.file, f.line),
-    )
-    title = SUMMARY_TITLE + (" (dry run)" if dry_run else "")
-    lines = [
-        title,
-        "",
-        f"Reviewed **{result.chunks_reviewed}** of **{len(plan.chunks)}** chunk(s) "
-        f"from **{len(plan.files)}** of **{plan.total_files}** changed file(s).",
-        "",
-        "| Severity | Findings |",
-        "| --- | --- |",
-        *(f"| {severity} | {counts.get(severity, 0)} |" for severity in SEVERITIES),
-    ]
-    if ordered:
-        lines += ["", "#### Findings", ""]
-        lines += [format_finding(f) for f in ordered[:MAX_FINDINGS_IN_SUMMARY]]
-        if len(ordered) > MAX_FINDINGS_IN_SUMMARY:
-            lines.append(f"- ...and {len(ordered) - MAX_FINDINGS_IN_SUMMARY} more.")
-    elif result.chunks_reviewed:
-        lines += ["", "No problems found in the reviewed code."]
-    lines += _skipped_section([*plan.skipped, *result.skipped])
-    lines += [
-        "",
-        f"<sub>Model `{result.model or settings.model}`, prompt `{PROMPT_VERSION}`. "
-        f"Tokens: {result.input_tokens:,} in, {result.output_tokens:,} out. "
-        f"Estimated cost: ${result.cost(settings):.4f}.</sub>",
-    ]
-    return "\n".join(lines)
-
-
-def format_not_reviewed(plan: DiffPlan, reason: str) -> str:
-    """Summary when the LLM review could not run at all (N14: skip, don't fail)."""
-    lines = [
-        SUMMARY_TITLE,
-        "",
-        f"Review skipped: {reason}",
-        "",
-        f"Changed files: **{plan.total_files}**. Would have reviewed **{len(plan.files)}** "
-        f"in **{len(plan.chunks)}** chunk(s).",
-    ]
-    return "\n".join([*lines, *_skipped_section(plan.skipped)])

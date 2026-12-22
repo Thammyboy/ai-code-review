@@ -7,24 +7,22 @@ import json
 import pytest
 from fakes import FakeLLM, finding
 
-from reviewer.config import LLMSettings
+from reviewer.config import LLMSettings, ReviewSettings
 from reviewer.diff import Chunk, DiffPlan, Hunk, Skipped
 from reviewer.llm import LLMError
 from reviewer.review import (
     FINDINGS_SCHEMA,
     PROMPT_VERSION,
-    SUMMARY_TITLE,
     Finding,
     InvalidOutput,
     ReviewResult,
-    added_lines,
+    added_line_text,
     build_user_message,
-    format_not_reviewed,
-    format_summary,
     keep_findings_in_diff,
     load_prompt,
     parse_output,
     run_review,
+    select_findings,
 )
 
 # New file lines: 1 "import os" (context), 2 "x = 2" (added), 3 "y = 3" (added), 4 "z" (context)
@@ -61,13 +59,13 @@ def test_schema_requires_every_field_and_allows_no_extras() -> None:
 # --- Validation (F6) -------------------------------------------------------------
 
 
-def test_added_lines_counts_new_file_line_numbers() -> None:
-    assert added_lines(CHUNK) == {2, 3}
+def test_added_lines_use_new_file_line_numbers() -> None:
+    assert added_line_text(CHUNK) == {2: "x = 2", 3: "y = 3"}
 
 
 def test_added_lines_with_several_hunks() -> None:
     second = Hunk(10, 2, 11, 3, (" a", "+b", " c"))
-    assert added_lines(Chunk("f.py", (HUNK, second))) == {2, 3, 12}
+    assert set(added_line_text(Chunk("f.py", (HUNK, second)))) == {2, 3, 12}
 
 
 def test_parse_output_accepts_valid_json() -> None:
@@ -156,47 +154,28 @@ def test_cost_uses_prices_from_config() -> None:
     assert result.cost(settings) == pytest.approx(6.0)
 
 
-# --- Summary comment (F7, N10) -------------------------------------------------------
+# --- Thresholds (F9, N16) --------------------------------------------------------------
 
 
-def test_summary_counts_by_severity_and_lists_findings_high_first() -> None:
-    result = ReviewResult(
-        findings=[
-            Finding(**finding(severity="low", line=3, message="Low thing.")),
-            Finding(**finding(severity="high", message="High thing.", suggested_fix="x = 3")),
-        ],
-        chunks_reviewed=1,
-        input_tokens=5000,
-        output_tokens=1000,
-        model="claude-opus-5-5",
+def make(**overrides: object) -> Finding:
+    return Finding(**finding(**overrides))
+
+
+def test_default_threshold_is_medium_severity() -> None:
+    kept, below = select_findings(
+        [make(severity="low"), make(severity="medium"), make(severity="high")], ReviewSettings()
     )
-    plan = make_plan(skipped=[Skipped("yarn.lock", "matches ignore pattern `yarn.lock`")])
-    body = format_summary(plan, result, LLMSettings())
-
-    assert body.startswith(SUMMARY_TITLE + "\n")
-    assert "| high | 1 |" in body and "| medium | 0 |" in body and "| low | 1 |" in body
-    assert body.index("High thing.") < body.index("Low thing.")
-    assert "Suggested fix: x = 3" in body
-    assert "`yarn.lock`: matches ignore pattern" in body
-    assert "5,000 in, 1,000 out" in body
-    assert "$0.0400" in body  # 5,000 x $4/M + 1,000 x $20/M
-    assert f"prompt `{PROMPT_VERSION}`" in body
+    assert [f.severity for f in kept] == ["high", "medium"]
+    assert [f.severity for f in below] == ["low"]
 
 
-def test_summary_with_no_findings_says_so() -> None:
-    body = format_summary(make_plan(), ReviewResult(chunks_reviewed=1), LLMSettings())
-    assert "No problems found" in body
+def test_unsure_findings_are_held_back() -> None:
+    settings = ReviewSettings(min_confidence=0.7)
+    kept, below = select_findings([make(confidence=0.69), make(confidence=0.7)], settings)
+    assert [f.confidence for f in kept] == [0.7]
+    assert len(below) == 1
 
 
-def test_summary_marks_dry_run_and_skipped_chunks() -> None:
-    result = ReviewResult(skipped=[Skipped("src/app.py", "LLM call failed: timeout")])
-    body = format_summary(make_plan(), result, LLMSettings(), dry_run=True)
-    assert body.startswith(SUMMARY_TITLE + " (dry run)")
-    assert "`src/app.py`: LLM call failed: timeout" in body
-    assert "No problems found" not in body
-
-
-def test_not_reviewed_summary_gives_the_reason() -> None:
-    body = format_not_reviewed(make_plan(), "no LLM API key.")
-    assert body.startswith(SUMMARY_TITLE)
-    assert "Review skipped: no LLM API key." in body
+def test_review_remembers_the_text_of_each_line_with_a_finding() -> None:
+    result = run_review(FakeLLM({"findings": [finding(line=2)]}), make_plan(), system="S")
+    assert result.line_text == {("src/app.py", 2): "x = 2"}

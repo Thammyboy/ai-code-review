@@ -1,4 +1,4 @@
-"""Settings a repository can put in `.ai-review.yml` (F3, F5, N7 to N10).
+"""Settings a repository can put in `.ai-review.yml` (F1, F3, F5, F9, N7 to N10, N18).
 
 Every field has a default, so a repository with no config file gets sensible
 behaviour. Unknown keys are rejected, so a typo such as `max_file` gives a
@@ -15,6 +15,11 @@ Example `.ai-review.yml`:
       max_changed_lines: 2000
       max_chunk_tokens: 8000
       max_run_tokens: 60000
+    review:
+      min_severity: medium         # post findings at or above this: low, medium or high
+      min_confidence: 0.6          # and at least this sure, from 0 to 1
+      max_inline_comments: 10      # new inline comments per run; the rest go in the summary
+      review_drafts: false
     llm:
       model: claude-opus-5-5
       effort: medium
@@ -46,6 +51,17 @@ class Limits(BaseModel):
     max_run_tokens: int = Field(default=60000, ge=1000)
 
 
+class ReviewSettings(BaseModel):
+    """Which findings reach the pull request (F1, F9, N15, N16, N18)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_severity: Literal["low", "medium", "high"] = "medium"
+    min_confidence: float = Field(default=0.6, ge=0, le=1)
+    max_inline_comments: int = Field(default=10, ge=0, le=50)
+    review_drafts: bool = False
+
+
 class LLMSettings(BaseModel):
     """Which model reviews the diff, and its price for the cost estimate (F5, N9, N10).
 
@@ -70,6 +86,7 @@ class Config(BaseModel):
     ignore: list[str] = Field(default_factory=list)
     use_default_ignore: bool = True
     limits: Limits = Field(default_factory=Limits)
+    review: ReviewSettings = Field(default_factory=ReviewSettings)
     llm: LLMSettings = Field(default_factory=LLMSettings)
 
 

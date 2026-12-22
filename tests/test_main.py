@@ -6,15 +6,17 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 from fakes import FakeLLM, finding
 
+from reviewer.comments import SUMMARY_MARKER, SUMMARY_TITLE, format_inline
 from reviewer.github_client import GitHubClient
 from reviewer.llm import LLMError
-from reviewer.main import read_event, run
-from reviewer.review import SUMMARY_TITLE
+from reviewer.main import DEFAULT_BOT_LOGIN, read_event, run
+from reviewer.review import Finding
 
 FAKE_TOKEN = "fake-token-for-tests"
 FAKE_LLM_KEY = "sk-fake-llm-key-for-tests"
@@ -38,11 +40,15 @@ PR_FILES = [
 ]
 
 
+def write_event(path: Path, **overrides: Any) -> None:
+    pr = {"number": 7, "draft": False, "base": {"sha": "base123"}, "head": {"sha": "head456"}}
+    path.write_text(json.dumps({"action": "opened", "pull_request": {**pr, **overrides}}))
+
+
 @pytest.fixture
 def event_file(tmp_path: Path) -> Path:
     path = tmp_path / "event.json"
-    payload = {"action": "opened", "pull_request": {"number": 7, "base": {"sha": "base123"}}}
-    path.write_text(json.dumps(payload))
+    write_event(path)
     return path
 
 
@@ -62,6 +68,9 @@ def fake_github(
     config_yaml: str | None = None,
     files_status: int = 200,
     comment_status: int = 201,
+    review_status: int = 200,
+    issue_comments: list[dict[str, Any]] | None = None,
+    review_comments: list[dict[str, Any]] | None = None,
 ) -> GitHubClient:
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
@@ -73,7 +82,13 @@ def fake_github(
             return httpx.Response(200, json={"type": "file", "content": content})
         if path.endswith("/pulls/7/files"):
             return httpx.Response(files_status, json=PR_FILES)
-        if path.endswith("/issues/7/comments"):
+        if path.endswith("/pulls/7/comments"):
+            return httpx.Response(200, json=review_comments or [])
+        if path.endswith("/pulls/7/reviews"):
+            return httpx.Response(review_status, json={})
+        if path.endswith("/issues/7/comments") and request.method == "GET":
+            return httpx.Response(200, json=issue_comments or [])
+        if path.endswith("/issues/7/comments") or "/issues/comments/" in path:
             return httpx.Response(
                 comment_status, json={"html_url": "https://github.com/octo/demo/pull/7#c1"}
             )
@@ -82,17 +97,27 @@ def fake_github(
     return GitHubClient(FAKE_TOKEN, transport=httpx.MockTransport(handler))
 
 
+def writes(seen: list[httpx.Request]) -> list[str]:
+    return [f"{r.method} {r.url.path}" for r in seen if r.method != "GET"]
+
+
 def posted_body(seen: list[httpx.Request]) -> str:
-    [comment] = [r for r in seen if r.method == "POST"]
+    """The text of the summary comment, whether it was posted or edited."""
+    [comment] = [r for r in seen if r.method != "GET" and "/issues/" in r.url.path]
     return str(json.loads(comment.content)["body"])
+
+
+def posted_review(seen: list[httpx.Request]) -> dict[str, Any]:
+    [review] = [r for r in seen if r.url.path.endswith("/reviews")]
+    return dict(json.loads(review.content))
 
 
 def test_read_event_reads_number_and_base(event_file: Path) -> None:
     pr = read_event(str(event_file))
-    assert (pr.number, pr.base_sha) == (7, "base123")
+    assert (pr.number, pr.base_sha, pr.head_sha, pr.draft) == (7, "base123", "head456", False)
 
 
-def test_posts_one_summary_comment_with_findings(event_file: Path) -> None:
+def test_posts_inline_comments_and_one_summary(event_file: Path) -> None:
     seen: list[httpx.Request] = []
     llm = FakeLLM({"findings": [finding(line=2, message="x changed without a test.")]})
     code = run(make_env(event_file), client=fake_github(seen), provider=llm)
@@ -103,10 +128,62 @@ def test_posts_one_summary_comment_with_findings(event_file: Path) -> None:
     body = posted_body(seen)
     assert body.startswith(SUMMARY_TITLE + "\n")
     assert "| high | 1 |" in body
-    assert "`src/app.py` line 2: x changed without a test." in body
+    review = posted_review(seen)
+    assert (review["commit_id"], review["event"]) == ("head456", "COMMENT")
+    [inline] = review["comments"]
+    assert (inline["path"], inline["line"], inline["side"]) == ("src/app.py", 2, "RIGHT")
+    assert "x changed without a test." in inline["body"]
     assert "`package-lock.json`: matches ignore pattern" in body
     assert "`logo.png`: matches ignore pattern" in body
     assert all(r.headers["Authorization"] == f"Bearer {FAKE_TOKEN}" for r in seen)
+
+
+def test_second_push_edits_the_summary_and_repeats_nothing(event_file: Path) -> None:
+    bot = {"login": DEFAULT_BOT_LOGIN}
+    old = format_inline(Finding(**finding(message="First wording.")), "x = 2")
+    seen: list[httpx.Request] = []
+    github = fake_github(
+        seen,
+        issue_comments=[{"id": 55, "body": SUMMARY_MARKER, "user": bot}],
+        review_comments=[{"id": 9, "body": old, "user": bot, "reactions": {"-1": 1}}],
+    )
+    llm = FakeLLM({"findings": [finding(message="Second wording.")]})
+
+    assert run(make_env(event_file), client=github, provider=llm) == 0
+    assert writes(seen) == ["PATCH /repos/octo/demo/issues/comments/55"]
+    assert "Already commented on an earlier push: **1**" in posted_body(seen)
+    assert "Marked wrong so far: **1** of **1**" in posted_body(seen)
+
+
+def test_refused_inline_comments_move_to_the_summary(event_file: Path) -> None:
+    seen: list[httpx.Request] = []
+    llm = FakeLLM({"findings": [finding(message="Still worth saying.")]})
+    code = run(make_env(event_file), client=fake_github(seen, review_status=422), provider=llm)
+
+    assert code == 0
+    assert "`src/app.py` line 2: Still worth saying." in posted_body(seen)
+
+
+def test_low_severity_findings_are_not_posted(event_file: Path) -> None:
+    seen: list[httpx.Request] = []
+    llm = FakeLLM({"findings": [finding(severity="low", message="Nitpick.")]})
+    run(make_env(event_file), client=fake_github(seen), provider=llm)
+
+    assert writes(seen) == ["POST /repos/octo/demo/issues/7/comments"]
+    assert "Nitpick." not in posted_body(seen)
+    assert "1 finding(s) below the threshold" in posted_body(seen)
+
+
+def test_drafts_are_skipped_unless_configured(event_file: Path) -> None:
+    write_event(event_file, draft=True)
+    seen: list[httpx.Request] = []
+    llm = FakeLLM()
+    assert run(make_env(event_file), client=fake_github(seen), provider=llm) == 0
+    assert llm.calls == [] and writes(seen) == []
+
+    config = "review:\n  review_drafts: true\n"
+    run(make_env(event_file), client=fake_github(seen, config_yaml=config), provider=llm)
+    assert len(llm.calls) == 1
 
 
 def test_dry_run_prints_the_summary_and_posts_nothing(
@@ -118,7 +195,8 @@ def test_dry_run_prints_the_summary_and_posts_nothing(
 
     output = capsys.readouterr().out
     assert code == 0
-    assert not [r for r in seen if r.method == "POST"]
+    assert writes(seen) == []
+    assert "Would comment on src/app.py:2" in output
     assert SUMMARY_TITLE + " (dry run)" in output
     assert "Dry run finding." in output
 

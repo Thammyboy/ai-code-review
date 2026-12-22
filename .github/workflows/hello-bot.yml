@@ -1,14 +1,19 @@
-# Runs the bot on this repository's own pull requests (milestone 3: LLM review, one summary comment).
+# Runs the bot on this repository's own pull requests.
 name: AI code review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # Least privilege: read the code, write PR comments, nothing else.
 permissions:
   contents: read
   pull-requests: write
+
+# A new push replaces a review that is still running for the same pull request.
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   review:

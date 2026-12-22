@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import anthropic
-import httpx
+import httpx2 as httpx
 import pytest
 
 from reviewer.config import LLMSettings
