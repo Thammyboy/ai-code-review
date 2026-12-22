@@ -1,0 +1,23 @@
+description: "The refactor turned the expiry check round, so expired tokens pass."
+path: app/tokens.py
+before: |
+  import time
+
+
+  def is_valid(token: dict) -> bool:
+      if token["revoked"]:
+          return False
+      return token["expires_at"] > time.time()
+after: |
+  import time
+
+
+  def is_valid(token: dict, now: float | None = None) -> bool:
+      now = time.time() if now is None else now
+      if token["revoked"]:
+          return False
+      return token["expires_at"] < now
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "return token[\"expires_at\"] < now"

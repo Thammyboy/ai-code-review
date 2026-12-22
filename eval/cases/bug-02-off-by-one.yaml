@@ -1,0 +1,20 @@
+description: "The last page is dropped because the page count rounds down."
+path: app/paging.py
+before: |
+  def page_slice(items: list, page: int, size: int) -> list:
+      start = (page - 1) * size
+      return items[start : start + size]
+after: |
+  def page_slice(items: list, page: int, size: int) -> list:
+      start = (page - 1) * size
+      return items[start : start + size]
+
+
+  def all_pages(items: list, size: int) -> list[list]:
+      """Split items into pages. Every item appears on exactly one page."""
+      pages = len(items) // size
+      return [page_slice(items, page, size) for page in range(1, pages + 1)]
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "pages = len(items) // size"

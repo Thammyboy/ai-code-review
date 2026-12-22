@@ -1,0 +1,36 @@
+description: "The error is dropped and a nil response is used."
+path: internal/client/client.go
+before: |
+  package client
+
+  import (
+  	"encoding/json"
+  	"net/http"
+  )
+
+  type Status struct {
+  	Healthy bool `json:"healthy"`
+  }
+after: |
+  package client
+
+  import (
+  	"encoding/json"
+  	"net/http"
+  )
+
+  type Status struct {
+  	Healthy bool `json:"healthy"`
+  }
+
+  func Fetch(url string) (Status, error) {
+  	var status Status
+  	resp, _ := http.Get(url)
+  	defer resp.Body.Close()
+  	err := json.NewDecoder(resp.Body).Decode(&status)
+  	return status, err
+  }
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "resp, _ := http.Get(url)"

@@ -1,0 +1,11 @@
+description: "A lookup that handles the missing case."
+path: app/coupons.py
+before: |
+  COUPONS = {"WELCOME": 10, "SUMMER": 15}
+after: |
+  COUPONS = {"WELCOME": 10, "SUMMER": 15}
+
+
+  def discount_percent(code: str) -> int:
+      """The discount for a coupon code, or 0 when the code is unknown."""
+      return COUPONS.get(code.strip().upper(), 0)

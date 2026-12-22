@@ -1,0 +1,26 @@
+description: "Removing from a list while looping over it skips items."
+path: app/sessions.py
+before: |
+  import time
+
+
+  def is_expired(session: dict) -> bool:
+      return session["expires_at"] <= time.time()
+after: |
+  import time
+
+
+  def is_expired(session: dict) -> bool:
+      return session["expires_at"] <= time.time()
+
+
+  def drop_expired(sessions: list[dict]) -> None:
+      """Remove every expired session from the list, in place."""
+      for session in sessions:
+          if is_expired(session):
+              sessions.remove(session)
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "for session in sessions:"
+  - "sessions.remove(session)"

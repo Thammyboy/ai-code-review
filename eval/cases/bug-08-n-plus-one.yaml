@@ -1,0 +1,20 @@
+description: "One query per order inside a loop."
+path: app/reports.py
+before: |
+  def recent_orders(db) -> list[dict]:
+      return db.query("SELECT id, customer_id, total FROM orders ORDER BY id DESC LIMIT 5000")
+after: |
+  def recent_orders(db) -> list[dict]:
+      return db.query("SELECT id, customer_id, total FROM orders ORDER BY id DESC LIMIT 5000")
+
+
+  def orders_with_names(db) -> list[dict]:
+      rows = []
+      for order in recent_orders(db):
+          customer = db.query("SELECT name FROM customers WHERE id = ?", order["customer_id"])
+          rows.append({**order, "customer": customer[0]["name"]})
+      return rows
+category: performance
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "customer = db.query("

@@ -1,0 +1,11 @@
+description: "A new query that binds its parameters."
+path: app/products.py
+before: |
+  import sqlite3
+after: |
+  import sqlite3
+
+
+  def products_in_category(db: sqlite3.Connection, category: str) -> list[tuple]:
+      query = "SELECT id, name FROM products WHERE category = ? ORDER BY name"
+      return db.execute(query, (category,)).fetchall()

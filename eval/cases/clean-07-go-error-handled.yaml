@@ -1,0 +1,35 @@
+description: "A Go function that checks its error and closes the body."
+path: internal/client/ping.go
+before: |
+  package client
+
+  import (
+  	"fmt"
+  	"net/http"
+  	"time"
+  )
+
+  var httpClient = &http.Client{Timeout: 5 * time.Second}
+after: |
+  package client
+
+  import (
+  	"fmt"
+  	"net/http"
+  	"time"
+  )
+
+  var httpClient = &http.Client{Timeout: 5 * time.Second}
+
+  // Ping reports an error unless the health endpoint answers 200.
+  func Ping(baseURL string) error {
+  	resp, err := httpClient.Get(baseURL + "/healthz")
+  	if err != nil {
+  		return fmt.Errorf("ping: %w", err)
+  	}
+  	defer resp.Body.Close()
+  	if resp.StatusCode != http.StatusOK {
+  		return fmt.Errorf("ping: unexpected status %d", resp.StatusCode)
+  	}
+  	return nil
+  }

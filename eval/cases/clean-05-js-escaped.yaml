@@ -1,0 +1,19 @@
+description: "User text is added with textContent, which is safe."
+path: src/names.js
+before: |
+  export function clear(list) {
+    list.replaceChildren();
+  }
+after: |
+  export function clear(list) {
+    list.replaceChildren();
+  }
+
+  export function showNames(list, names) {
+    clear(list);
+    for (const name of names) {
+      const item = document.createElement("li");
+      item.textContent = name;
+      list.append(item);
+    }
+  }

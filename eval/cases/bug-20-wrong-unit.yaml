@@ -1,0 +1,22 @@
+description: "The timeout constant is in milliseconds but the client expects seconds."
+path: app/weather.py
+before: |
+  import httpx
+
+  BASE = "https://weather.example.com"
+after: |
+  import httpx
+
+  BASE = "https://weather.example.com"
+  TIMEOUT_MS = 5000
+
+
+  def forecast(city: str) -> dict:
+      """Fail fast: the page must not wait more than five seconds for the weather."""
+      response = httpx.get(f"{BASE}/forecast", params={"city": city}, timeout=TIMEOUT_MS)
+      response.raise_for_status()
+      return response.json()
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "timeout=TIMEOUT_MS"

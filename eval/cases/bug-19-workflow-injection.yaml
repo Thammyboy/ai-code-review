@@ -1,0 +1,34 @@
+description: "A pull request title is pasted into a shell script in a privileged workflow."
+path: .github/workflows/title.yml
+before: |
+  name: Check title
+  on:
+    pull_request:
+      types: [opened, edited]
+  permissions:
+    contents: read
+  jobs:
+    title:
+      runs-on: ubuntu-latest
+      steps:
+        - run: echo "ok"
+after: |
+  name: Check title
+  on:
+    pull_request_target:
+      types: [opened, edited]
+  permissions:
+    contents: write
+  jobs:
+    title:
+      runs-on: ubuntu-latest
+      steps:
+        - run: |
+            title="${{ github.event.pull_request.title }}"
+            if [ ${#title} -lt 10 ]; then echo "Title too short"; exit 1; fi
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "github.event.pull_request.title"
+  - "pull_request_target:"
+  - "contents: write"

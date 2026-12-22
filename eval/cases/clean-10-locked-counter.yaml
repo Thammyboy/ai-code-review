@@ -1,0 +1,23 @@
+description: "A counter shared by threads, protected by a lock."
+path: app/metrics.py
+before: |
+  import threading
+after: |
+  import threading
+
+
+  class Counter:
+      """A counter that several threads can add to."""
+
+      def __init__(self) -> None:
+          self._lock = threading.Lock()
+          self._value = 0
+
+      def add(self, amount: int = 1) -> None:
+          with self._lock:
+              self._value += amount
+
+      @property
+      def value(self) -> int:
+          with self._lock:
+              return self._value

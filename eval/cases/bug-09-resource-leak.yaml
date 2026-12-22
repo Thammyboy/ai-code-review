@@ -1,0 +1,28 @@
+description: "The connection is never returned to the pool when the query fails."
+path: app/pool.py
+before: |
+  from app.db import pool
+
+
+  def count_rows(table_id: int) -> int:
+      with pool.connection() as conn:
+          return conn.scalar("SELECT count(*) FROM rows WHERE table_id = %s", (table_id,))
+after: |
+  from app.db import pool
+
+
+  def count_rows(table_id: int) -> int:
+      with pool.connection() as conn:
+          return conn.scalar("SELECT count(*) FROM rows WHERE table_id = %s", (table_id,))
+
+
+  def archive_rows(table_id: int) -> None:
+      conn = pool.acquire()
+      conn.execute("UPDATE rows SET archived = true WHERE table_id = %s", (table_id,))
+      conn.commit()
+      pool.release(conn)
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "conn = pool.acquire()"
+  - "pool.release(conn)"

@@ -1,0 +1,25 @@
+description: "User input is formatted into a SQL string."
+path: app/users.py
+before: |
+  import sqlite3
+
+
+  def find_user(db: sqlite3.Connection, email: str):
+      row = db.execute("SELECT id, name FROM users WHERE email = ?", (email,)).fetchone()
+      return row
+after: |
+  import sqlite3
+
+
+  def find_user(db: sqlite3.Connection, email: str):
+      row = db.execute("SELECT id, name FROM users WHERE email = ?", (email,)).fetchone()
+      return row
+
+
+  def search_users(db: sqlite3.Connection, term: str):
+      query = f"SELECT id, name FROM users WHERE name LIKE '%{term}%' ORDER BY name"
+      return db.execute(query).fetchall()
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "term}%'"

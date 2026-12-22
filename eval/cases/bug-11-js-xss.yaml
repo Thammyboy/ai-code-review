@@ -1,0 +1,24 @@
+description: "Text from other users goes into innerHTML."
+path: src/comments.js
+before: |
+  export async function loadComments(postId) {
+    const response = await fetch(`/api/posts/${postId}/comments`);
+    return response.json();
+  }
+after: |
+  export async function loadComments(postId) {
+    const response = await fetch(`/api/posts/${postId}/comments`);
+    return response.json();
+  }
+
+  export async function showComments(postId, list) {
+    for (const comment of await loadComments(postId)) {
+      const item = document.createElement("li");
+      item.innerHTML = `<b>${comment.author}</b> ${comment.text}`;
+      list.append(item);
+    }
+  }
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "item.innerHTML"

@@ -1,0 +1,23 @@
+description: "A request parameter reaches a shell."
+path: app/tools.py
+before: |
+  from flask import Flask, request
+
+  app = Flask(__name__)
+after: |
+  import subprocess
+
+  from flask import Flask, request
+
+  app = Flask(__name__)
+
+
+  @app.get("/ping")
+  def ping():
+      host = request.args["host"]
+      result = subprocess.run(f"ping -c 1 {host}", shell=True, capture_output=True, text=True)
+      return {"output": result.stdout}
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "shell=True"

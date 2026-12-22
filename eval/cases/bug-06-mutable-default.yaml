@@ -1,0 +1,18 @@
+description: "A list default is shared between calls."
+path: app/cart.py
+before: |
+  def total(items: list[dict]) -> float:
+      return sum(item["price"] * item["quantity"] for item in items)
+after: |
+  def total(items: list[dict]) -> float:
+      return sum(item["price"] * item["quantity"] for item in items)
+
+
+  def add_item(item: dict, items: list[dict] = []) -> list[dict]:
+      """Add an item to a cart. Starts a new cart when none is given."""
+      items.append(item)
+      return items
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "items: list[dict] = []"

@@ -1,0 +1,24 @@
+description: "A promise is used as a boolean, so the check always passes."
+path: src/routes/invoices.js
+before: |
+  import { canRead, loadInvoice } from "../services/invoices.js";
+
+  export async function getInvoice(req, res) {
+    const invoice = await loadInvoice(req.params.id);
+    if (!invoice) return res.status(404).end();
+    res.json(invoice);
+  }
+after: |
+  import { canRead, loadInvoice } from "../services/invoices.js";
+
+  export async function getInvoice(req, res) {
+    const invoice = await loadInvoice(req.params.id);
+    if (!invoice) return res.status(404).end();
+    // canRead is async: it looks the user's role up in the database.
+    if (!canRead(req.user, invoice)) return res.status(403).end();
+    res.json(invoice);
+  }
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "if (!canRead("

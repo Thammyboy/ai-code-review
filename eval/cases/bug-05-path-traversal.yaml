@@ -1,0 +1,28 @@
+description: "A file name from the URL can leave the upload folder."
+path: app/files.py
+before: |
+  from pathlib import Path
+
+  from flask import Flask, send_file
+
+  app = Flask(__name__)
+  UPLOADS = Path("/srv/uploads")
+after: |
+  from pathlib import Path
+
+  from flask import Flask, send_file
+
+  app = Flask(__name__)
+  UPLOADS = Path("/srv/uploads")
+
+
+  @app.get("/files/<path:name>")
+  def download(name: str):
+      target = UPLOADS / name
+      if not target.exists():
+          return {"error": "not found"}, 404
+      return send_file(target)
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "target = UPLOADS / name"

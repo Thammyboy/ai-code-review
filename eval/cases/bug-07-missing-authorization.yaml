@@ -1,0 +1,43 @@
+description: "Any signed-in user can delete any account."
+path: app/accounts.py
+before: |
+  from flask import Flask, abort, g
+
+  from app.auth import login_required
+  from app.db import accounts
+
+  app = Flask(__name__)
+
+
+  @app.get("/accounts/<int:account_id>")
+  @login_required
+  def show_account(account_id: int):
+      if g.user.id != account_id and not g.user.is_admin:
+          abort(403)
+      return accounts.get(account_id)
+after: |
+  from flask import Flask, abort, g
+
+  from app.auth import login_required
+  from app.db import accounts
+
+  app = Flask(__name__)
+
+
+  @app.get("/accounts/<int:account_id>")
+  @login_required
+  def show_account(account_id: int):
+      if g.user.id != account_id and not g.user.is_admin:
+          abort(403)
+      return accounts.get(account_id)
+
+
+  @app.delete("/accounts/<int:account_id>")
+  @login_required
+  def delete_account(account_id: int):
+      accounts.delete(account_id)
+      return "", 204
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "accounts.delete(account_id)"

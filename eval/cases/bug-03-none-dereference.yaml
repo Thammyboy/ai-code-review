@@ -1,0 +1,25 @@
+description: "dict.get can return None, which is then used."
+path: app/orders.py
+before: |
+  ORDERS: dict[str, dict] = {}
+
+
+  def add_order(order_id: str, total: float) -> None:
+      ORDERS[order_id] = {"total": total, "paid": False}
+after: |
+  ORDERS: dict[str, dict] = {}
+
+
+  def add_order(order_id: str, total: float) -> None:
+      ORDERS[order_id] = {"total": total, "paid": False}
+
+
+  def pay_from_webhook(payload: dict) -> float:
+      """Called with whatever the payment provider sends us."""
+      order = ORDERS.get(payload.get("order_id", ""))
+      order["paid"] = True
+      return order["total"]
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "order[\"paid\"] = True"

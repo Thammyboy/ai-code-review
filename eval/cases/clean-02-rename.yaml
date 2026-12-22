@@ -1,0 +1,12 @@
+description: "A variable gets a clearer name and nothing else changes."
+path: app/stats.py
+before: |
+  def mean(xs: list[float]) -> float:
+      if not xs:
+          return 0.0
+      return sum(xs) / len(xs)
+after: |
+  def mean(values: list[float]) -> float:
+      if not values:
+          return 0.0
+      return sum(values) / len(values)

@@ -1,0 +1,12 @@
+description: "A page size changes from 20 to 25."
+path: app/settings.py
+before: |
+  """Settings for the public site."""
+
+  PAGE_SIZE = 20
+  CACHE_SECONDS = 300
+after: |
+  """Settings for the public site."""
+
+  PAGE_SIZE = 25
+  CACHE_SECONDS = 300

@@ -1,0 +1,20 @@
+description: "yaml.load with the full loader can run code from an uploaded file."
+path: app/importer.py
+before: |
+  import yaml
+
+  DEFAULTS = {"format": "csv"}
+after: |
+  import yaml
+
+  DEFAULTS = {"format": "csv"}
+
+
+  def read_uploaded_settings(upload) -> dict:
+      """Settings file a customer uploads with their data."""
+      settings = yaml.load(upload.read(), Loader=yaml.UnsafeLoader)
+      return {**DEFAULTS, **settings}
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "yaml.UnsafeLoader"

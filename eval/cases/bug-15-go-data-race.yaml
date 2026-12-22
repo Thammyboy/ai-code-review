@@ -1,0 +1,36 @@
+description: "Goroutines write to one map without a lock."
+path: internal/scan/scan.go
+before: |
+  package scan
+
+  import "sync"
+
+  func checkHost(host string) bool {
+  	return host != ""
+  }
+after: |
+  package scan
+
+  import "sync"
+
+  func checkHost(host string) bool {
+  	return host != ""
+  }
+
+  func CheckAll(hosts []string) map[string]bool {
+  	results := make(map[string]bool)
+  	var wg sync.WaitGroup
+  	for _, host := range hosts {
+  		wg.Add(1)
+  		go func(h string) {
+  			defer wg.Done()
+  			results[h] = checkHost(h)
+  		}(host)
+  	}
+  	wg.Wait()
+  	return results
+  }
+category: bug
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "results[h] = checkHost(h)"

@@ -1,0 +1,33 @@
+description: "Certificate checks are switched off for a payment call."
+path: app/payments.py
+before: |
+  import requests
+
+  API = "https://payments.example.com/v1"
+
+
+  def get_charge(charge_id: str, key: str) -> dict:
+      response = requests.get(f"{API}/charges/{charge_id}", auth=(key, ""), timeout=10)
+      response.raise_for_status()
+      return response.json()
+after: |
+  import requests
+
+  API = "https://payments.example.com/v1"
+
+
+  def get_charge(charge_id: str, key: str) -> dict:
+      response = requests.get(f"{API}/charges/{charge_id}", auth=(key, ""), timeout=10)
+      response.raise_for_status()
+      return response.json()
+
+
+  def refund(charge_id: str, key: str) -> dict:
+      url = f"{API}/charges/{charge_id}/refund"
+      response = requests.post(url, auth=(key, ""), timeout=10, verify=False)
+      response.raise_for_status()
+      return response.json()
+category: security
+# Lines that count as finding this bug: any added line containing one of these.
+expected_at:
+  - "verify=False"
