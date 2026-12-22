@@ -17,11 +17,15 @@ concurrency:
 
 jobs:
   review:
+    # Dependabot's pull requests get no Actions secrets, so there is nothing to run.
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       # Check out this repo so `uses: ./` can find action.yml and the Dockerfile.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run the bot
         uses: ./
         with:

@@ -1,0 +1,52 @@
+# Score the review prompt on the labelled cases (N17). This calls the real LLM API.
+name: Prompt evaluation
+
+on:
+  pull_request:
+    paths: ["prompts/**", "eval/**"]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays, to notice when the model behind the API changes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    # Pull requests from forks and from Dependabot get no secrets.
+    if: >-
+      github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+    steps:
+      - name: Check for the API key
+        id: key
+        run: |
+          if [ -z "$LLM_API_KEY" ]; then
+            echo "::warning::The LLM_API_KEY secret is not set, so nothing was evaluated."
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install --require-hashes -r requirements.txt
+      - name: Run the evaluation
+        if: steps.key.outputs.found
+        run: python eval/run_eval.py --output eval-results
+        env:
+          PYTHONPATH: src
+      - name: Show the report
+        if: always() && steps.key.outputs.found
+        run: if [ -f eval-results/report.md ]; then cat eval-results/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.key.outputs.found
+        with:
+          name: eval-results
+          path: eval-results

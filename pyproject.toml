@@ -15,3 +15,15 @@ target-version = "py312"
 [tool.ruff.lint]
 # E/F: errors and pyflakes, I: import order, B: likely bugs, UP: modern syntax
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+files = ["src", "tests", "eval"]
+mypy_path = ["src", "tests", "eval"]
+strict = true
+
+[tool.coverage.run]
+source = ["src/reviewer"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true

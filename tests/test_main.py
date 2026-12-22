@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -375,7 +376,7 @@ def test_a_crash_exits_with_success_and_hides_the_details(
 
     codes: list[int] = []
     monkeypatch.setattr(main_module, "run", broken)
-    monkeypatch.setattr(main_module.os, "_exit", codes.append)
+    monkeypatch.setattr(os, "_exit", codes.append)
     main_module.main()
 
     output = capsys.readouterr().out

@@ -17,3 +17,5 @@ venv/
 # Personal notes (not for the public repo)
 requirements-personal.md
 eval-results/
+.coverage
+.mypy_cache/

@@ -1,0 +1,7 @@
+# Runtime dependencies. requirements.txt is made from this file, with every
+# indirect dependency pinned and hashed:
+#   pip-compile --generate-hashes --strip-extras requirements.in
+httpx==0.29.0
+pydantic==2.14.4
+PyYAML==6.0.4
+anthropic==2.19.0

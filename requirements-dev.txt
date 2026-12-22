@@ -1,4 +1,7 @@
 # Tools for local development and tests (not in the Docker image)
--r requirements.txt
+-r requirements.in
 pytest==9.2.0
 ruff==0.17.6
+mypy==2.5.0
+pytest-cov==7.1.0
+types-PyYAML==6.0.12.20261220
