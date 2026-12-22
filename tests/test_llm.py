@@ -10,7 +10,7 @@ import httpx2 as httpx
 import pytest
 
 from reviewer.config import LLMSettings
-from reviewer.llm import FALLBACK_BETA, AnthropicProvider, LLMError, make_provider
+from reviewer.llm import FALLBACK_BETA, MAX_RETRIES, AnthropicProvider, LLMError, make_provider
 from reviewer.review import FINDINGS_SCHEMA
 
 SECRET = "sk-test-not-a-real-key"
@@ -33,6 +33,11 @@ class FakeMessages:
         self.result = result
         self.kwargs: dict[str, Any] = {}
 
+    def count_tokens(self, **kwargs: Any) -> Any:
+        if isinstance(self.result, Exception):
+            raise self.result
+        return SimpleNamespace(input_tokens=77)
+
     def create(self, **kwargs: Any) -> Any:
         self.kwargs = kwargs
         if isinstance(self.result, Exception):
@@ -44,7 +49,7 @@ def provider_with(
     result: Any, settings: LLMSettings | None = None
 ) -> tuple[AnthropicProvider, FakeMessages]:
     messages = FakeMessages(result)
-    client: Any = SimpleNamespace(beta=SimpleNamespace(messages=messages))
+    client: Any = SimpleNamespace(messages=messages, beta=SimpleNamespace(messages=messages))
     return AnthropicProvider(SECRET, settings or LLMSettings(), client=client), messages
 
 
@@ -76,8 +81,10 @@ def test_sends_prompt_schema_and_settings() -> None:
 )
 def test_bad_stop_reasons_raise(stop_reason: str, message_text: str) -> None:
     provider, _ = provider_with(message(stop_reason=stop_reason))
-    with pytest.raises(LLMError, match=message_text):
+    with pytest.raises(LLMError, match=message_text) as raised:
         provider.complete("S", "U", FINDINGS_SCHEMA)
+    # These answers are billed, so the cost must not get lost (N10).
+    assert (raised.value.input_tokens, raised.value.output_tokens) == (120, 30)
 
 
 def test_api_errors_become_llm_errors_without_the_key() -> None:
@@ -101,3 +108,34 @@ def test_connection_errors_become_llm_errors() -> None:
 
 def test_make_provider_builds_anthropic_without_calling_it() -> None:
     assert isinstance(make_provider(SECRET, LLMSettings()), AnthropicProvider)
+
+
+def test_counts_tokens_and_guesses_high_when_it_cannot() -> None:
+    provider, _ = provider_with(message())
+    assert provider.count_tokens("S", "U") == 77
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    offline, _ = provider_with(anthropic.APIConnectionError(request=request))
+    assert offline.count_tokens("s" * 60, "u" * 40) == 50
+
+
+def test_the_sdk_retries_three_times_and_honours_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N12, through the real SDK with a fake network."""
+    waits: list[float] = []
+    monkeypatch.setattr("time.sleep", waits.append)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(429, headers={"retry-after": "3"}, json={"error": {}})
+
+    transport = httpx.MockTransport(handler)
+    client = anthropic.Anthropic(
+        api_key=SECRET, max_retries=MAX_RETRIES, http_client=httpx.Client(transport=transport)
+    )
+    with pytest.raises(LLMError, match="HTTP 429"):
+        AnthropicProvider(SECRET, LLMSettings(), client=client).complete("S", "U", FINDINGS_SCHEMA)
+    assert calls == ["/v1/messages"] * 4
+    assert waits == [3, 3, 3]

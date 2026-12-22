@@ -98,7 +98,7 @@ def load_cases(folder: Path = CASES_DIR) -> list[Case]:
 
 
 def run_case(provider: LLMProvider, case: Case, config: Config) -> CaseResult:
-    result = run_review(provider, DiffPlan(chunks=[case.chunk], total_files=1))
+    result = run_review(provider, DiffPlan(chunks=[case.chunk], total_files=1), config)
     kept, below = select_findings(result.findings, config.review)
     outcome = CaseResult(case, below=len(below), cost=result.cost(config.llm))
     outcome.skipped = [item.reason for item in result.skipped]

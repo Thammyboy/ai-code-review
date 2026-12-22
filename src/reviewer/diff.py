@@ -1,12 +1,13 @@
 """Turn a pull request's changed files into chunks an LLM can review.
 
-Three steps, each a pure function so it is easy to unit test:
+Four steps, each a pure function so it is easy to unit test:
 
 1. `filter_files`  drops files that should not be reviewed (F3): the ignore list,
                    deleted files, binary files and minified or generated code.
-2. `apply_limits`  keeps the run inside the file and changed-line limits (N7),
+2. `mask_secrets`  hides secret-looking strings and records where they were (N6).
+3. `apply_limits`  keeps the run inside the file and changed-line limits (N7),
                    reviewing source code before tests and docs.
-3. `make_chunks`   splits what is left into chunks that fit a token budget: one
+4. `make_chunks`   splits what is left into chunks that fit a token budget: one
                    file per chunk, split by hunk for big files (F4, N8), and stops
                    when the run's token budget is used up (N7).
 
@@ -19,10 +20,12 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reviewer.config import Config
+from reviewer.patch import HUNK_HEADER
+from reviewer.secrets import SecretHit, mask_patch
 
 # Built-in ignore list (F3). Patterns follow .gitignore rules: a pattern without
 # a "/" matches the file name in any folder, and "name/" matches a folder anywhere.
@@ -78,10 +81,8 @@ DEFAULT_IGNORE: tuple[str, ...] = (
 MINIFIED_LINE_LENGTH = 1000
 
 # Rough token count: about 4 characters per token for code and English. Good
-# enough for budgeting; milestone 3 can swap in the provider's own counter.
+# enough for chunking; the cost budget uses the provider's own counter (N9).
 CHARS_PER_TOKEN = 4
-
-HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 
 DOC_EXTENSIONS = (".md", ".rst", ".txt", ".adoc")
 TEST_PATTERNS = (
@@ -182,6 +183,7 @@ class DiffPlan:
     chunks: list[Chunk] = field(default_factory=list)
     skipped: list[Skipped] = field(default_factory=list)
     total_files: int = 0
+    secrets: list[SecretHit] = field(default_factory=list)
 
     @property
     def tokens(self) -> int:
@@ -271,7 +273,20 @@ def filter_files(
     return kept, skipped
 
 
-# --- Step 2: limits ---------------------------------------------------------
+# --- Step 2: mask secrets ---------------------------------------------------
+
+
+def mask_secrets(files: Sequence[ChangedFile]) -> tuple[list[ChangedFile], list[SecretHit]]:
+    masked: list[ChangedFile] = []
+    hits: list[SecretHit] = []
+    for file in files:
+        patch, found = mask_patch(file.path, file.patch or "")
+        masked.append(replace(file, patch=patch))
+        hits += found
+    return masked, hits
+
+
+# --- Step 3: limits ---------------------------------------------------------
 
 
 def file_priority(path: str) -> int:
@@ -311,7 +326,7 @@ def apply_limits(
     return kept, skipped
 
 
-# --- Step 3: chunk ----------------------------------------------------------
+# --- Step 4: chunk ----------------------------------------------------------
 
 
 def estimate_tokens(text: str) -> int:
@@ -443,12 +458,14 @@ def make_chunks(files: Sequence[ChangedFile], config: Config) -> tuple[list[Chun
 
 
 def plan_review(files: Sequence[ChangedFile], config: Config) -> DiffPlan:
-    """Run all three steps and return the chunks to send plus everything skipped."""
+    """Run all four steps and return the chunks to send plus everything skipped."""
     reviewable, skipped_filter = filter_files(files, config)
-    within_limits, skipped_limits = apply_limits(reviewable, config)
+    masked, secrets = mask_secrets(reviewable)
+    within_limits, skipped_limits = apply_limits(masked, config)
     chunks, skipped_budget = make_chunks(within_limits, config)
     return DiffPlan(
         chunks=chunks,
         skipped=[*skipped_filter, *skipped_limits, *skipped_budget],
         total_files=len(files),
+        secrets=secrets,
     )

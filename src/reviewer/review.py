@@ -11,21 +11,29 @@ For every chunk of the diff plan:
    in this chunk, so every finding can become an inline comment (F6).
 
 `select_findings` then applies the severity and confidence thresholds (F9).
+Chunks are reviewed a few at a time (N13), inside a cost budget (N9) and a time limit
+(N14). Secrets that were masked in the diff are added as findings of their own (N6).
 Turning findings into comments happens in `comments.py`.
 """
 
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from reviewer.config import LLMSettings, ReviewSettings
+from reviewer.budget import Budget
+from reviewer.config import Config, LLMSettings, ReviewSettings
 from reviewer.diff import Chunk, DiffPlan, Skipped
 from reviewer.llm import LLMError, LLMProvider
+from reviewer.log import RunLog
+from reviewer.secrets import SecretHit
 
 PROMPT_VERSION = "v1"
 PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
@@ -93,6 +101,13 @@ class InvalidOutput(ValueError):
     """The model's answer is not valid JSON or does not match the schema."""
 
 
+def token_cost(settings: LLMSettings, input_tokens: int, output_tokens: int) -> float:
+    return (
+        input_tokens * settings.input_price_per_mtok
+        + output_tokens * settings.output_price_per_mtok
+    ) / 1_000_000
+
+
 @dataclass
 class ReviewResult:
     findings: list[Finding] = field(default_factory=list)
@@ -107,10 +122,7 @@ class ReviewResult:
 
     def cost(self, settings: LLMSettings) -> float:
         """Estimated US dollars, from the prices in the config (N9, N10)."""
-        return (
-            self.input_tokens * settings.input_price_per_mtok
-            + self.output_tokens * settings.output_price_per_mtok
-        ) / 1_000_000
+        return token_cost(settings, self.input_tokens, self.output_tokens)
 
 
 # --- Prompt -----------------------------------------------------------------
@@ -121,9 +133,9 @@ def load_prompt(version: str = PROMPT_VERSION, prompts_dir: Path = PROMPTS_DIR) 
 
 
 def build_user_message(chunk: Chunk) -> str:
-    return (
-        f"Review this part of the pull request: `{chunk.label}`.\n\n<diff>\n{chunk.text()}\n</diff>"
-    )
+    # A "</diff>" inside the diff must not look like the end of the untrusted part (N5).
+    diff = chunk.text().replace("</diff>", "<\\/diff>")
+    return f"Review this part of the pull request: `{chunk.label}`.\n\n<diff>\n{diff}\n</diff>"
 
 
 # --- Validation -------------------------------------------------------------
@@ -191,44 +203,140 @@ def select_findings(
 # --- Running the review ------------------------------------------------------
 
 
-def review_chunk(provider: LLMProvider, system: str, chunk: Chunk, result: ReviewResult) -> None:
-    """Review one chunk and add its findings, tokens and any skip reason to `result`."""
+@dataclass
+class ChunkOutcome:
+    """What reviewing one chunk gave. Each worker thread fills in its own."""
+
+    findings: list[Finding] = field(default_factory=list)
+    skipped: str = ""  # the reason, if the chunk was not reviewed
+    dropped: int = 0
+    attempts: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    model: str = ""
+
+    def cost(self, settings: LLMSettings) -> float:
+        return token_cost(settings, self.input_tokens, self.output_tokens)
+
+
+def review_chunk(
+    provider: LLMProvider, system: str, chunk: Chunk, budget: Budget, settings: LLMSettings
+) -> ChunkOutcome:
+    """Review one chunk, trying once more if the answer is not valid (F6)."""
     user = build_user_message(chunk)
-    problem = ""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    outcome = ChunkOutcome()
+    most = token_cost(settings, provider.count_tokens(system, user), settings.max_output_tokens)
+    while outcome.attempts < MAX_ATTEMPTS:
+        if not budget.reserve(most):
+            outcome.skipped = "over the run's cost budget"
+            return outcome
+        before = outcome.cost(settings)
+        outcome.attempts += 1
         try:
             response = provider.complete(system, user, FINDINGS_SCHEMA)
         except LLMError as error:
-            print(f"::warning::Skipped {chunk.label}: {error}.")
-            result.skipped.append(Skipped(chunk.label, f"LLM call failed: {error}"))
-            return
-        result.input_tokens += response.input_tokens
-        result.output_tokens += response.output_tokens
-        result.model = response.model
+            outcome.input_tokens += error.input_tokens
+            outcome.output_tokens += error.output_tokens
+            outcome.skipped = f"LLM call failed: {error}"
+            return outcome
+        else:
+            outcome.input_tokens += response.input_tokens
+            outcome.output_tokens += response.output_tokens
+            outcome.model = response.model
+        finally:
+            budget.settle(most, outcome.cost(settings) - before)
         try:
             output = parse_output(response.text)
         except InvalidOutput as error:
-            problem = str(error)
-            print(f"Attempt {attempt} for {chunk.label}: answer {problem}.")
+            outcome.skipped = f"invalid LLM output twice: {error}"
             continue
-        kept, dropped = keep_findings_in_diff(output.findings, chunk)
-        result.findings.extend(kept)
-        text = added_line_text(chunk)
-        result.line_text.update({(f.file, f.line): text[f.line] for f in kept})
-        result.dropped += dropped
-        result.chunks_reviewed += 1
-        if dropped:
-            print(f"{chunk.label}: dropped {dropped} finding(s) that pointed outside the diff.")
-        return
-    print(f"::warning::Skipped {chunk.label}: the answer {problem}, twice.")
-    result.skipped.append(Skipped(chunk.label, f"invalid LLM output twice: {problem}"))
+        outcome.findings, outcome.dropped = keep_findings_in_diff(output.findings, chunk)
+        outcome.skipped = ""
+        return outcome
+    return outcome
 
 
-def run_review(provider: LLMProvider, plan: DiffPlan, system: str | None = None) -> ReviewResult:
-    """Send every chunk of the plan to the LLM, one at a time."""
-    system = system if system is not None else load_prompt()
+def add_secret_findings(result: ReviewResult, secrets: Sequence[SecretHit]) -> None:
+    """Report masked secrets, in place of anything the model said about the mask (N6)."""
+    places = {(hit.path, hit.line) for hit in secrets}
+    result.findings = [
+        f for f in result.findings if f.category != "security" or (f.file, f.line) not in places
+    ]
+    for hit in secrets:
+        article = "an" if hit.kind[0] in "AEIOU" else "a"
+        result.line_text[hit.path, hit.line] = hit.line_text
+        result.findings.append(
+            Finding(
+                file=hit.path,
+                line=hit.line,
+                severity="high",
+                category="security",
+                message=f"This line looks like it holds {article} {hit.kind}. Anyone who can "
+                "read the repository can read it, also after a later commit removes it.",
+                suggested_fix="Revoke it, then load the new value from a secret store or an "
+                "environment variable.",
+                confidence=1.0,
+            )
+        )
+
+
+def run_review(
+    provider: LLMProvider,
+    plan: DiffPlan,
+    config: Config | None = None,
+    system: str | None = None,
+    log: RunLog | None = None,
+) -> ReviewResult:
+    """Send the chunks to the LLM, a few at a time, inside the cost and time limits.
+
+    Chunks still running when time is up are reported as skipped. Their threads cannot
+    be stopped, so `main` ends the process without waiting for them.
+    """
+    config = config or Config()
+    log = log or RunLog()
+    prompt = system if system is not None else load_prompt()
+    budget = Budget(config.limits.max_cost_usd)
     result = ReviewResult()
-    for chunk in plan.chunks:
-        print(f"Reviewing {chunk.label} (about {chunk.tokens:,} tokens)")
-        review_chunk(provider, system, chunk, result)
+
+    def work(chunk: Chunk) -> ChunkOutcome:
+        start = time.monotonic()
+        outcome = review_chunk(provider, prompt, chunk, budget, config.llm)
+        log.event(
+            "chunk_done",
+            chunk=chunk.label,
+            attempts=outcome.attempts,
+            findings=len(outcome.findings),
+            dropped=outcome.dropped,
+            skipped=outcome.skipped,
+            input_tokens=outcome.input_tokens,
+            output_tokens=outcome.output_tokens,
+            seconds=round(time.monotonic() - start, 2),
+        )
+        return outcome
+
+    pool = ThreadPoolExecutor(max_workers=config.llm.concurrency)
+    futures = [pool.submit(work, chunk) for chunk in plan.chunks]
+    wait(futures, timeout=max(config.limits.max_seconds - log.seconds, 0))
+    budget.close()
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    for chunk, future in zip(plan.chunks, futures, strict=True):  # plan order, not finish order
+        if not future.done() or future.cancelled():
+            result.skipped.append(Skipped(chunk.label, "the run's time limit was reached"))
+            continue
+        outcome = future.result()
+        result.input_tokens += outcome.input_tokens
+        result.output_tokens += outcome.output_tokens
+        result.dropped += outcome.dropped
+        result.model = outcome.model or result.model
+        if outcome.skipped:
+            result.skipped.append(Skipped(chunk.label, outcome.skipped))
+            continue
+        result.chunks_reviewed += 1
+        result.findings += outcome.findings
+        text = added_line_text(chunk)
+        result.line_text.update({(f.file, f.line): text[f.line] for f in outcome.findings})
+    add_secret_findings(result, plan.secrets)
+    for item in result.skipped:
+        log.problem("chunk_skipped", f"Skipped {item.path}: {item.reason}.")
     return result

@@ -15,6 +15,8 @@ Example `.ai-review.yml`:
       max_changed_lines: 2000
       max_chunk_tokens: 8000
       max_run_tokens: 60000
+      max_cost_usd: 1.0            # stop sending when the run could pass this
+      max_seconds: 420             # skip what is not reviewed by then
     review:
       min_severity: medium         # post findings at or above this: low, medium or high
       min_confidence: 0.6          # and at least this sure, from 0 to 1
@@ -23,7 +25,8 @@ Example `.ai-review.yml`:
     llm:
       model: claude-opus-5-5
       effort: medium
-      max_output_tokens: 16000
+      max_output_tokens: 12000
+      concurrency: 3               # requests at the same time
       input_price_per_mtok: 4.0    # US dollars per million input tokens
       output_price_per_mtok: 20.0  # US dollars per million output tokens
 """
@@ -49,6 +52,10 @@ class Limits(BaseModel):
     max_chunk_tokens: int = Field(default=8000, ge=1000)
     # N7: total diff tokens sent in one run. Chunks past this are skipped.
     max_run_tokens: int = Field(default=60000, ge=1000)
+    # N9: estimated US dollars per run, from the prices in `llm`.
+    max_cost_usd: float = Field(default=1.0, gt=0)
+    # N14: finish before the workflow's 10-minute timeout would fail the check.
+    max_seconds: int = Field(default=420, ge=30, le=540)
 
 
 class ReviewSettings(BaseModel):
@@ -75,7 +82,8 @@ class LLMSettings(BaseModel):
     provider: Literal["anthropic"] = "anthropic"
     model: str = Field(default="claude-opus-5-5", min_length=1)
     effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
-    max_output_tokens: int = Field(default=16000, ge=1000)
+    max_output_tokens: int = Field(default=12000, ge=1000)
+    concurrency: int = Field(default=3, ge=1, le=10)
     input_price_per_mtok: float = Field(default=4.0, ge=0)
     output_price_per_mtok: float = Field(default=20.0, ge=0)
 

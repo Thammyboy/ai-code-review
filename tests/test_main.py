@@ -41,7 +41,8 @@ PR_FILES = [
 
 
 def write_event(path: Path, **overrides: Any) -> None:
-    pr = {"number": 7, "draft": False, "base": {"sha": "base123"}, "head": {"sha": "head456"}}
+    head = {"sha": "head456", "repo": {"full_name": "octo/demo"}}
+    pr = {"number": 7, "draft": False, "base": {"sha": "base123"}, "head": head}
     path.write_text(json.dumps({"action": "opened", "pull_request": {**pr, **overrides}}))
 
 
@@ -67,6 +68,7 @@ def fake_github(
     seen: list[httpx.Request],
     config_yaml: str | None = None,
     files_status: int = 200,
+    files: list[dict[str, Any]] | None = None,
     comment_status: int = 201,
     review_status: int = 200,
     issue_comments: list[dict[str, Any]] | None = None,
@@ -81,7 +83,7 @@ def fake_github(
             content = base64.b64encode(config_yaml.encode()).decode()
             return httpx.Response(200, json={"type": "file", "content": content})
         if path.endswith("/pulls/7/files"):
-            return httpx.Response(files_status, json=PR_FILES)
+            return httpx.Response(files_status, json=files or PR_FILES)
         if path.endswith("/pulls/7/comments"):
             return httpx.Response(200, json=review_comments or [])
         if path.endswith("/pulls/7/reviews"):
@@ -94,7 +96,8 @@ def fake_github(
             )
         return httpx.Response(500)
 
-    return GitHubClient(FAKE_TOKEN, transport=httpx.MockTransport(handler))
+    transport = httpx.MockTransport(handler)
+    return GitHubClient(FAKE_TOKEN, transport=transport, sleep=lambda seconds: None)
 
 
 def writes(seen: list[httpx.Request]) -> list[str]:
@@ -258,15 +261,15 @@ def test_config_is_read_from_the_base_commit(event_file: Path) -> None:
     assert "`src/app.py`: matches ignore pattern `src/**`" in posted_body(seen)
 
 
-def test_invalid_config_fails_with_a_clear_error(
+def test_invalid_config_is_explained_in_the_comment(
     event_file: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seen: list[httpx.Request] = []
     code = run(make_env(event_file), client=fake_github(seen, config_yaml="max_file: 3\n"))
 
-    assert code == 1
+    assert code == 0  # N14: say what is wrong, but don't fail every pull request
     assert "max_file" in capsys.readouterr().out
-    assert not [r for r in seen if r.method == "POST"]
+    assert "Review skipped: .ai-review.yml has invalid settings" in posted_body(seen)
 
 
 def test_skips_other_events(event_file: Path) -> None:
@@ -288,6 +291,93 @@ def test_api_error_never_prints_the_token(
     code = run(make_env(event_file), client=fake_github(seen, files_status=403), provider=FakeLLM())
 
     output = capsys.readouterr().out
-    assert code == 1
+    assert code == 0
     assert "HTTP 403 when listing the changed files" in output
     assert FAKE_TOKEN not in output
+
+
+@pytest.mark.parametrize("repo", [{"full_name": "stranger/demo"}, None])
+def test_fork_pull_requests_are_skipped_without_any_request(
+    event_file: Path, tmp_path: Path, repo: dict[str, str] | None
+) -> None:
+    write_event(event_file, head={"sha": "head456", "repo": repo})
+    seen: list[httpx.Request] = []
+    llm = FakeLLM()
+    summary = tmp_path / "summary.md"
+    env = make_env(event_file, GITHUB_STEP_SUMMARY=str(summary), LLM_API_KEY=FAKE_LLM_KEY)
+
+    assert run(env, client=fake_github(seen), provider=llm) == 0
+    assert seen == [] and llm.calls == []
+    assert "pull requests from forks are not reviewed" in summary.read_text()
+
+
+def test_job_summary_shows_the_review_and_the_time(event_file: Path, tmp_path: Path) -> None:
+    summary = tmp_path / "summary.md"
+    env = make_env(event_file, GITHUB_STEP_SUMMARY=str(summary))
+    run(env, client=fake_github([]), provider=FakeLLM({"findings": [finding()]}))
+
+    text = summary.read_text()
+    assert "| high | 1 |" in text and "Time taken:" in text
+    assert SUMMARY_MARKER not in text
+
+
+def test_logs_are_json_with_the_run_id_and_no_code(
+    event_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = make_env(event_file, GITHUB_RUN_ID="4242")
+    llm = FakeLLM({"findings": [finding(message="A secret opinion.")]})
+    run(env, client=fake_github([]), provider=llm)
+
+    output = capsys.readouterr().out
+    records = [json.loads(line) for line in output.splitlines()]  # every line is JSON
+    assert {r["run_id"] for r in records} == {"4242"}
+    names = [r["event"] for r in records]
+    assert names == ["start", "config", "plan", "chunk_done", "review_done", "posted"]
+    assert "x = 2" not in output and "A secret opinion." not in output
+
+
+def test_a_secret_in_the_diff_is_masked_and_reported(
+    event_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    patch = f'@@ -1 +1,2 @@\n import os\n+KEY = "{key}"'
+    file = {"filename": "src/app.py", "status": "modified", "additions": 1, "patch": patch}
+    seen: list[httpx.Request] = []
+    llm = FakeLLM()
+    run(make_env(event_file), client=fake_github(seen, files=[file]), provider=llm)
+
+    assert "[MASKED AWS access key]" in llm.calls[0][1]
+    [inline] = posted_review(seen)["comments"]
+    assert inline["line"] == 2 and "an AWS access key" in inline["body"]
+    everything = str(llm.calls) + capsys.readouterr().out + str([r.content for r in seen])
+    assert key not in everything
+
+
+def test_an_unreachable_github_does_not_fail_the_check(
+    event_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route")
+
+    transport = httpx.MockTransport(handler)
+    client = GitHubClient(FAKE_TOKEN, transport=transport, sleep=lambda seconds: None)
+    assert run(make_env(event_file), client=client, provider=FakeLLM()) == 0
+    assert "Could not reach GitHub when reading the config" in capsys.readouterr().out
+
+
+def test_a_crash_exits_with_success_and_hides_the_details(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import reviewer.main as main_module
+
+    def broken(env: object) -> int:
+        raise RuntimeError("text from the diff")
+
+    codes: list[int] = []
+    monkeypatch.setattr(main_module, "run", broken)
+    monkeypatch.setattr(main_module.os, "_exit", codes.append)
+    main_module.main()
+
+    output = capsys.readouterr().out
+    assert codes == [0]
+    assert "RuntimeError" in output and "text from the diff" not in output

@@ -16,6 +16,9 @@ class FakeLLM:
         self.answers = list(answers)
         self.calls: list[tuple[str, str]] = []
 
+    def count_tokens(self, system: str, user: str) -> int:
+        return 1000
+
     def complete(self, system: str, user: str, json_schema: Mapping[str, Any]) -> LLMResponse:
         self.calls.append((system, user))
         answer = self.answers.pop(0) if self.answers else {"findings": []}
