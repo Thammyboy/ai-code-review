@@ -1,6 +1,6 @@
 # Container for the AI code review action. The base image is pinned by digest, so a
 # build today and a build next month start from the same bytes. Dependabot updates it.
-FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534 AS build
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f AS build
 
 # Install the dependencies into a virtual environment that the final stage copies.
 # --require-hashes refuses any package that is not exactly the one in requirements.txt.
@@ -10,7 +10,7 @@ RUN python -m venv --without-pip /opt/venv \
     && pip --python /opt/venv/bin/python install --no-cache-dir --require-hashes -r requirements.txt
 
 
-FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
+FROM python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f
 
 # Don't write .pyc files, and print logs straight away (no buffering).
 ENV PATH=/opt/venv/bin:$PATH \
