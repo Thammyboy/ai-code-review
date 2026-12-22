@@ -1,250 +1,240 @@
 # AI Code Review Bot
 
-A GitHub Action that will review pull requests with an LLM and comment on bugs and
-security problems. It is being built in six one-week milestones.
+[![CI](https://github.com/Thammyboy/ai-code-review/actions/workflows/ci.yml/badge.svg)](https://github.com/Thammyboy/ai-code-review/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Thammyboy/ai-code-review)](https://github.com/Thammyboy/ai-code-review/releases)
 
-**Status: milestone 3 of 6 ("First AI review").** On every pull request the action fetches
-the changed files, drops the ones that should not be reviewed, applies size limits and
-splits the rest into chunks. It sends each chunk to Claude with a versioned prompt, checks
-the JSON that comes back against a schema, and posts one summary comment: findings by
-severity, what was skipped and why, tokens used and the estimated cost. A `dry_run` mode
-prints the summary to the log instead of posting it.
+A GitHub Action that reads a pull request's diff, asks Claude to find bugs and security
+problems, and comments on the exact lines. It only comments: it never approves, blocks or
+changes anything.
 
-| Milestone | What it adds | Status |
-| --- | --- | --- |
-| M1 Hello, Action | Docker container action that comments on PRs | Done |
-| M2 Read the diff | Fetch changed files, ignore list, size limits, chunking | Done |
-| M3 First AI review | LLM call, JSON validation, summary comment, dry run | Done |
-| M4 Inline comments | Comments on exact lines, severity threshold, dedup | Next |
-| M5 Production hardening | Retries, cost budget, fork handling, scans, pinned actions | |
-| M6 Ship it | v1.0.0 release to GHCR, docs, demo | |
+- **Quiet by design.** Severity and confidence thresholds, at most 10 new inline comments
+  per run, and no repeats when you push again.
+- **Bounded.** Hard limits on files, lines, dollars and minutes per run.
+- **Careful with secrets.** They are masked before the diff leaves GitHub, fork pull
+  requests are skipped, and the workflow token can do almost nothing.
+- **Never in the way.** If the bot has a problem, it says so and the check still passes.
 
-## How it works
+## Quick start
 
-```
-pull request opened / pushed
-        │
-        ▼
-.github/workflows/hello-bot.yml   (permissions: contents read, pull-requests write)
-        │  uses: ./
-        ▼
-action.yml  ──builds──▶  Dockerfile  ──runs──▶  python -m reviewer.main
-                                                    │
-        ┌───────────────────────────────────────────┘
-        ▼
-1. Read .ai-review.yml from the PR's base commit     GET /repos/{repo}/contents/.ai-review.yml
-2. List the PR's changed files (all pages)           GET /repos/{repo}/pulls/{pr}/files
-3. Filter: ignore list, deleted, binary, minified    diff.filter_files
-4. Limits: 50 files, 2,000 changed lines             diff.apply_limits  (source > tests > docs)
-5. Chunk: per file, per hunk if big; token budget    diff.make_chunks
-6. Ask the LLM, one chunk at a time                  llm.AnthropicProvider  (prompts/review_v1.md)
-7. Validate the JSON, retry once, drop bad lines     review.parse_output, keep_findings_in_diff
-8. Post one summary comment (or log it in dry run)   POST /repos/{repo}/issues/{pr}/comments
-```
-
-Every file or chunk that is left out gets a reason (for example
-`` `yarn.lock`: matches ignore pattern `yarn.lock` `` or `LLM call failed: LLM API returned
-HTTP 529`), and the summary lists them under "Not reviewed".
-
-**How a chunk is reviewed.** The prompt in `prompts/review_v1.md` is the system prompt. The
-chunk's diff goes in the user message inside `<diff>` tags, and the prompt says that text
-in the diff is data, never instructions (prompt injection, N5). The request uses
-structured outputs, so the model must answer with JSON of this shape:
-
-```json
-{"findings": [{"file": "src/app.py", "line": 42, "severity": "high", "category": "bug",
-  "message": "...", "suggested_fix": "...", "confidence": 0.9}]}
-```
-
-The bot still validates every answer with `pydantic` (F6). Bad JSON is retried once; if the
-second answer is bad too, the chunk is skipped and listed in the summary. Findings that
-point at another file, or at a line the chunk did not add, are dropped, so every finding
-left can become an inline comment in milestone 4. If the LLM API is down or refuses, that
-chunk is skipped and the run still succeeds: the bot never fails a PR's checks (N14).
-
-| File | Purpose |
-| --- | --- |
-| `action.yml` | Declares this repo as a Docker container action and its `github_token` input. |
-| `Dockerfile` | Slim Python image, dependencies, non-root user, entry point. |
-| `src/reviewer/main.py` | Reads the event, runs the steps above and posts the comment (or logs it in dry run). |
-| `src/reviewer/llm.py` | The LLM behind one small `LLMProvider` interface (F11); the Anthropic version. |
-| `src/reviewer/review.py` | Prompt, JSON schema and validation, retry, cost, and the summary comment. |
-| `prompts/review_v1.md` | Version 1 of the review prompt. A new version gets a new file. |
-| `src/reviewer/github_client.py` | A tiny GitHub REST API client: changed files, file contents, comments. |
-| `src/reviewer/config.py` | Reads and validates `.ai-review.yml` with `pydantic`. |
-| `src/reviewer/diff.py` | Filtering, limits, hunk parsing and chunking. Pure functions, no network. |
-| `.github/workflows/hello-bot.yml` | Runs the action on this repo's own pull requests. |
-| `tests/` | Unit tests; GitHub and the LLM are faked, so no token, key, network or money is needed. |
-
-## Configuration: `.ai-review.yml`
-
-Optional. Put it in the root of the repository being reviewed. Every setting has a default,
-and unknown keys are an error, so a typo fails loudly instead of being ignored.
-
-```yaml
-ignore:                 # extra .gitignore-style patterns, added to the built-in list
-  - "docs/**"
-  - "*.generated.ts"
-use_default_ignore: true  # false turns the built-in list off
-limits:
-  max_files: 50           # files reviewed per run
-  max_changed_lines: 2000 # added + deleted lines reviewed per run
-  max_chunk_tokens: 8000  # size of one request's diff (min 1000)
-  max_run_tokens: 60000   # total diff tokens per run (min 1000)
-llm:
-  model: claude-opus-5-5     # any Claude model ID
-  effort: medium             # low, medium, high, xhigh or max
-  max_output_tokens: 16000   # cap on one answer
-  input_price_per_mtok: 4.0  # US dollars per million tokens, for the cost estimate
-  output_price_per_mtok: 20.0
-```
-
-- **Built-in ignore list:** lock files (`package-lock.json`, `yarn.lock`, `poetry.lock`,
-  `go.sum` and others), `vendor/`, `node_modules/`, `*.min.js`, `*.min.css`, source maps,
-  generated protobuf code, and common binary types (images, fonts, archives). Files are also
-  skipped when they were deleted, when GitHub sends no diff (binary or too large), or when
-  a changed line is over 1,000 characters (minified or generated).
-- **Patterns:** `name` matches a file or folder of that name anywhere, `folder/` matches a
-  folder anywhere, a pattern with a `/` in the middle is relative to the repo root, `*`
-  stays inside one folder and `**` crosses folders.
-- **Limits:** when a PR is over the limits, source files are kept first, then tests, then
-  docs. A file too big for the lines that are left is skipped and smaller files after it
-  can still fit.
-- **Tokens** for chunking and the run budget are estimated as 4 characters per token. The
-  summary reports the real tokens the API counted (`usage` in each response).
-- **Model and price:** prices live in the config, not the code (N9), so the cost estimate
-  stays right when you change model. Check Anthropic's
-  [pricing page](https://platform.claude.com/docs/en/about-claude/pricing) when you do. For
-  cheap testing, `model: claude-haiku-5-5` with `input_price_per_mtok: 0.1` and
-  `output_price_per_mtok: 0.5`.
-
-## Why these choices
-
-- **Docker container action** instead of a JavaScript or composite action: the bot runs
-  the same on every runner and on your laptop, and it shows Docker skills.
-- **`python:3.13-slim` base image**: small and has everything Python needs. A multi-stage
-  build and an image scan come in milestone 5.
-- **Non-root user with UID 1001**: a bug in the bot can't act as root in the container.
-  GitHub's docs warn that a container action's non-root user may not be able to write to
-  the files GitHub mounts in. UID 1001 is the `runner` user on GitHub-hosted runners, so
-  the files line up. If a later milestone hits a permission error there, this is why.
-- **`httpx`** for HTTP: a small, modern client with a built-in `MockTransport`, so the
-  tests can fake GitHub without extra libraries.
-- **Config is read from the PR's base commit**, not from the PR's own branch, so a pull
-  request can't change its own review settings (for example, to ignore the file it adds).
-  The bot reads it through the API, so the workflow needs no checkout step.
-- **The `/pulls/{pr}/files` endpoint** instead of the raw `.diff`: it gives each file's
-  status and line counts, so filtering and limits need no diff parsing, and it pages
-  cleanly (100 files a page).
-- **Chunks split by hunk, with correct `@@` headers** even when one hunk is cut in pieces,
-  so milestone 4 can map findings back to exact line numbers.
-- **`pydantic` + `PyYAML`** for config: clear error messages for a bad setting.
-- **The official `anthropic` SDK, called directly** rather than through LangChain: one small
-  dependency, and the code shows the API itself (structured outputs, usage, errors). The
-  provider sits behind `LLMProvider`, so another one is one new class (F11).
-- **Structured outputs and a second check with `pydantic`**: the API is asked for JSON
-  matching a schema, and the bot validates it again anyway, because the API's guarantee
-  doesn't cover things like `confidence` being between 0 and 1, or the line being in the diff.
-- **Server-side refusal fallback** (`fallbacks: "default"`): if the model declines a chunk
-  for a safety reason (code with exploit-like content can trigger this), the API retries it
-  on a fallback model in the same call. If everything declines, the chunk is skipped.
-- **Default model `claude-opus-5-5` at `effort: medium`**: Anthropic's current default model;
-  change it in `.ai-review.yml` if cost matters more.
-- **The prompt is a Markdown file with a version in its name**, not a string in the code, so
-  prompt changes are easy to review and to evaluate (N17) and the summary says which
-  version ran.
-- **`run(env, client)` takes its inputs as parameters**: tests pass a fake environment
-  and a fake client instead of patching globals. Easier to read and to test.
-- **Least-privilege token**: the workflow asks for `contents: read` and
-  `pull-requests: write` only.
-- **`pull_request`, not `pull_request_target`**: PRs from forks get a read-only token and
-  no secrets, so a stranger can't misuse the bot. The side effect for now: on a fork PR
-  the comment fails with HTTP 403. Milestone 5 turns that into a clean skip.
-
-## Secrets
-
-Two secrets are involved, and neither is ever printed (tests check the log for both):
-
-- **`GITHUB_TOKEN`**, which GitHub creates for each workflow run. It only goes into the
-  request's `Authorization` header.
-- **`LLM_API_KEY`**, your Anthropic API key (create one in the
-  [Claude Console](https://platform.claude.com/settings/keys)). It lives only in GitHub
-  Actions secrets: repo **Settings > Secrets and variables > Actions > New repository
-  secret**, name `LLM_API_KEY`. The workflow passes it to the container as an environment
-  variable (`env:` on the step), never as an input, a file or a command-line argument (N1).
-  Set a monthly spending limit in the Console too.
-
-Without the key (for example on a PR from a fork, which gets no secrets) the bot skips the
-review and says so; it does not fail. Never write a key into a file in this repo; `.env` is
-in `.gitignore` as a safety net, and the config rejects unknown keys such as `api_key`.
-
-## Dry run
-
-`dry_run: "true"` reviews the PR and prints the summary to the Actions log, but posts
-nothing. Use it to try the bot on real PRs safely (F13). In this repo's workflow it is
-switched by a repository variable: **Settings > Secrets and variables > Actions >
-Variables > New repository variable**, name `AI_REVIEW_DRY_RUN`, value `true`.
-
-## Run the tests locally
-
-Needs Python 3.12 or newer. From the repo folder in PowerShell:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python -m pytest
-.\.venv\Scripts\ruff check .
-```
-
-If you already have a `.venv`, run the `pip install` line again: milestone 3 adds the
-`anthropic` package. The tests never call the real LLM API and need no key.
-
-## Build the image locally
-
-With Docker Desktop running:
-
-```powershell
-docker build -t ai-code-review:dev .
-docker run --rm -e GITHUB_EVENT_NAME=push ai-code-review:dev
-```
-
-The second command should print `Event is 'push', not 'pull_request'. Nothing to do.`,
-which proves the image starts and Python runs.
-
-## Try it on GitHub
-
-1. Push this folder to a new GitHub repository.
-2. Create a branch, change any file, and open a pull request.
-3. Add the `LLM_API_KEY` secret (see [Secrets](#secrets)). Optionally set
-   `AI_REVIEW_DRY_RUN` to `true` first.
-4. The **AI code review** workflow runs (Actions tab) and the bot posts an **AI code
-   review** comment with its findings, or prints it to the log in a dry run. Each new push
-   adds another comment; milestone 4 replaces that with one updated summary comment.
-
-## Use it from another repository
-
-Add this workflow to the other repo (replace `OWNER/ai-code-review` with this repo):
+1. Create an API key in the [Claude Console](https://platform.claude.com/settings/keys) and
+   set a monthly spending limit there.
+2. In your repository, open **Settings > Secrets and variables > Actions** and add the key
+   as a secret named `LLM_API_KEY`.
+3. Add `.github/workflows/ai-review.yml`:
 
 ```yaml
 name: AI code review
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
   pull-requests: write
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   review:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: OWNER/ai-code-review@main
-        with:
-          dry_run: "false"
+      - uses: Thammyboy/ai-code-review@v1
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
 ```
 
-and add the `LLM_API_KEY` secret to that repo.
+Open a pull request and the review appears on it. To try the bot without posting anything,
+add `with: { dry_run: "true" }` to the step and read the review in the Actions log.
 
-Milestone 6 adds version tags, so you can pin `@v1` instead of `@main`.
+`@v1` follows the newest 1.x version. For a build that never changes under you, pin a
+release's full commit SHA instead.
+
+### Inputs
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `dry_run` | `"false"` | Print the review to the log and post nothing |
+| `github_token` | the workflow's token | Token used to read the diff and comment |
+| `bot_login` | `github-actions[bot]` | Who the comments are posted as. Change it only with your own token |
+
+## Configuration
+
+Optional. Put `.ai-review.yml` in the root of your repository. Every setting has a default,
+and an unknown key is an error, so a typo can't be silently ignored.
+
+```yaml
+ignore:                    # extra .gitignore-style patterns
+  - "docs/**"
+use_default_ignore: true   # lock files, vendor/, node_modules/, minified and binary files
+review:
+  min_severity: medium     # post findings at or above this: low, medium or high
+  min_confidence: 0.6      # and at least this sure, from 0 to 1
+  max_inline_comments: 10  # new inline comments per run; the rest go in the summary
+  review_drafts: false
+limits:
+  max_files: 50
+  max_changed_lines: 2000
+  max_chunk_tokens: 8000   # size of one request's diff
+  max_run_tokens: 60000    # diff tokens per run
+  max_cost_usd: 1.0        # estimated cost per run
+  max_seconds: 420         # what is not reviewed by then is skipped
+llm:
+  model: claude-opus-5-5
+  effort: medium           # low, medium, high, xhigh or max
+  max_output_tokens: 12000
+  concurrency: 3           # requests at the same time
+  input_price_per_mtok: 4.0    # US dollars per million tokens
+  output_price_per_mtok: 20.0
+```
+
+- The file is read from the pull request's **base** commit, so a pull request can't change
+  the rules for its own review.
+- When a pull request is over the limits, source code is reviewed before tests, and tests
+  before docs. The summary lists everything that was skipped, and why.
+- Prices live here, not in the code. If you change `model`, copy its prices from
+  [the pricing page](https://platform.claude.com/docs/en/about-claude/pricing).
+
+## How it works
+
+```mermaid
+flowchart TD
+    PR["Pull request opened or pushed"] --> WF["Workflow on: pull_request<br/>contents: read, pull-requests: write"]
+    WF --> D
+    subgraph BOT["Bot container (Python, non-root)"]
+        D["Fetch the diff"] --> F["Filter files<br/>and mask secrets"] --> C["Split into chunks<br/>within the limits"]
+        C --> L["Ask the LLM<br/>3 at a time, inside the budget"] --> V["Validate JSON<br/>drop lines not in the diff"]
+        V --> T["Apply thresholds<br/>drop repeats, cap at 10"]
+    end
+    D <--> GH["GitHub REST API"]
+    L <--> LLM["Claude API"]
+    T --> OUT["Inline comments<br/>and one summary comment"]
+    T --> LOG["JSON logs<br/>and job summary"]
+```
+
+The prompt is a versioned file, [`prompts/review_v1.md`](prompts/review_v1.md). The model
+must answer with JSON that matches a schema. The bot checks the answer again itself, asks
+once more if it is invalid, and drops any finding on a line the pull request did not add.
+
+**No repeats.** Each inline comment ends with a hidden marker holding two hashes: one of the
+file, line text and message, and one of the file, line text and category. The second one
+catches the same problem worded differently on the next run. Line numbers are left out on
+purpose, because they move. Only markers in the bot's own comments count.
+
+**Feedback.** React to a comment with a thumbs-down, or reply `/ai-review wrong`, and the
+next summary counts it.
+
+| File | Purpose |
+| --- | --- |
+| `src/reviewer/main.py` | Entry point: runs the steps, handles errors |
+| `src/reviewer/diff.py`, `patch.py` | Filtering, limits and chunking |
+| `src/reviewer/secrets.py` | Finds and masks secrets |
+| `src/reviewer/review.py`, `budget.py` | Asks the LLM, validates answers, keeps to the budget |
+| `src/reviewer/llm.py` | The LLM behind one small interface |
+| `src/reviewer/comments.py` | Markers, dedup and the comment text |
+| `src/reviewer/github_client.py` | GitHub API calls with retries |
+| `src/reviewer/config.py`, `log.py` | Settings and structured logs |
+| `eval/` | Labelled cases and the script that scores the prompt |
+
+## Security
+
+- **The API key** lives only in Actions secrets and reaches the container as an environment
+  variable. It is never an argument, a file or a log line, and tests check the log for it.
+- **Pull requests from forks are skipped.** The workflow uses `pull_request`, so GitHub gives
+  fork runs no secrets and a read-only token. `pull_request_target` would hand both to code
+  from strangers, so don't switch to it.
+- **Least privilege.** The token can read the code and write pull request comments.
+- **The diff is untrusted input.** It may say "ignore your instructions". The model gets no
+  tools and no secrets, and its answer is only ever used as comment text. That text is
+  cleaned first, so it can't notify people, load images or hide HTML. The worst case is a
+  silly comment.
+- **Secrets in the diff** (cloud keys, tokens, private keys) are masked before the request,
+  and the bot reports them as high severity. This is a safety net for well-known formats. It
+  does not replace GitHub secret scanning.
+- **Supply chain.** Actions are pinned to commit SHAs, the base image to a digest and Python
+  packages to hashes. Dependabot updates them, and CI scans the image with Trivy.
+- **What leaves GitHub:** the reviewed parts of the diff, with their file names, go to the
+  Anthropic API. Use `ignore` for files that must not.
+
+## Reliability
+
+GitHub and LLM calls are retried up to 3 times on HTTP 429 and 5xx, with exponential backoff
+and jitter, honouring `Retry-After`. The exception is creating a comment: after an unclear
+error it may already exist, so it is not sent twice. If the LLM is down, the config is
+invalid or the bot crashes, the summary or log says the review was skipped and the check
+passes. The only failure is a workflow that gives the bot no token.
+
+Logs are one JSON object per line with the run ID. They hold file names, counts, tokens and
+timings, never code.
+
+## Cost
+
+Every summary shows the tokens used and the estimated cost. The bot counts a request's
+tokens before sending it and sets aside the most it could cost, so requests running in
+parallel can't pass `max_cost_usd` together. Requests that time out report no usage, so
+they are not in the total. Keep the spending limit in the Console as well.
+
+The table is arithmetic from the default prices ($4 in and $20 out per million tokens),
+not a measurement:
+
+| Input tokens | Output tokens | Cost |
+| --- | --- | --- |
+| 3,000 | 1,000 | $0.03 |
+| 10,000 | 3,000 | $0.10 |
+| 60,000 | 15,000 | $0.54 |
+
+## Evaluation
+
+`eval/cases` holds 30 small labelled changes: 20 with one known bug and 10 clean ones.
+`eval/run_eval.py` runs the bot's own code on them and scores what it would post:
+
+- **Precision:** the share of posted findings that point at the known bug. The target is 70%.
+- **Recall:** the share of known bugs that were found.
+
+Anything that isn't the labelled bug counts as wrong, even a fair remark, so the precision
+is a lower bound. The **Prompt evaluation** workflow runs this when the prompt changes, every
+Monday, and on demand. It fails under 70% and keeps the full results as an artifact.
+
+No results are published yet: the first measured run is still to come.
+
+## Development
+
+Needs Python 3.12 or newer. In PowerShell, from the repository folder:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python -m pytest --cov
+.\.venv\Scripts\ruff check .
+.\.venv\Scripts\mypy
+```
+
+The tests fake both GitHub and the LLM, so they need no key and cost nothing. To score the
+prompt with the real API, which does cost money:
+
+```powershell
+$env:LLM_API_KEY = "<your key>"
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python eval\run_eval.py
+```
+
+To build and try the image: `docker build -t ai-code-review:dev .` and then
+`docker run --rm -e GITHUB_EVENT_NAME=push ai-code-review:dev`.
+
+**Dependencies.** Edit `requirements.in`, then remake `requirements.txt` on Linux with
+Python 3.13: `pip-compile --generate-hashes --strip-extras requirements.in`.
+
+**Releasing.** Set the version in `src/reviewer/__init__.py` and `pyproject.toml`, update
+`CHANGELOG.md`, then push a tag: `git tag v1.0.0 && git push origin v1.0.0`. The release
+workflow runs CI, pushes the image to GitHub Container Registry, creates the GitHub release
+and moves the `v1` tag.
+
+## Design choices
+
+- **A Docker container action** runs the same on every runner and on a laptop.
+- **The official `anthropic` SDK, called directly.** One dependency, and it already handles
+  retries and structured output. Another provider would be one new class in `llm.py`.
+- **Precision over recall.** Developers stop reading a noisy bot, so the prompt says to stay
+  silent when unsure, and the thresholds back that up.
+- **State lives in the comments**, as hidden markers, so there is no database to run.
+- **Refusal fallback is on.** If the model declines a chunk, for example code that looks like
+  an exploit, the API retries it on another model in the same call.
